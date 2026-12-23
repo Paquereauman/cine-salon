@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 pub enum Job {
     /// Relire les dossiers ; `true` = retenter aussi les films inconnus
     Scan(bool),
+    /// Chercher les dossiers de films sur les disques
+    Find,
     Rebuild,
     /// (film, fiche choisie à la main)
     Fix(String, String),
@@ -180,7 +182,15 @@ impl Worker {
         let _ = std::fs::create_dir_all(store::DATA.join("photos-realisateurs"));
         self.rebuild();
         let mut next_scan = Instant::now();
+        let mut next_look = Instant::now();
         loop {
+            if Instant::now() >= next_look {
+                next_look = Instant::now() + Duration::from_secs(20);
+                let cfg = self.core.cfg.lock().unwrap().clone();
+                if cfg.folders.is_empty() && cfg.find_folders { if self.find_folders() { next_scan = Instant::now() } }
+                // un disque absent au démarrage vient d'être branché
+                else if self.offline.iter().any(|f| Path::new(f).is_dir()) { next_scan = Instant::now() }
+            }
             let job = if self.todo.is_empty() {
                 match rx.recv_timeout(Duration::from_secs(2)) {
                     Ok(j) => Some(j),
@@ -192,6 +202,7 @@ impl Worker {
             let quiet = self.touched.lock().unwrap().is_some_and(|t| t.elapsed() > Duration::from_secs(4));
             match job {
                 Some(Job::Scan(retry)) => next_scan = self.scan(retry),
+                Some(Job::Find) => if self.find_folders() { next_scan = self.scan(false) } else { self.core.toast("Aucun autre dossier de films trouvé") },
                 Some(j) => { self.handle(j); }
                 None if quiet || Instant::now() >= next_scan => next_scan = self.scan(false),
                 None if !self.todo.is_empty() => self.fetch_batch(),
@@ -201,6 +212,20 @@ impl Worker {
     }
 
     fn folders(&self) -> Vec<String> { self.core.cfg.lock().unwrap().folders.clone() }
+
+    /// Ajoute les dossiers de films trouvés sur ce PC ; vrai s'il y en a de nouveaux.
+    fn find_folders(&self) -> bool {
+        let found = crate::discover::film_folders();
+        let mut c = self.core.cfg.lock().unwrap();
+        let new: Vec<String> = found.into_iter().filter(|f| !c.folders.iter().any(|k| Path::new(f).starts_with(k) || Path::new(k).starts_with(f))).collect();
+        if new.is_empty() { return false }
+        let n = new.len();
+        c.folders.extend(new);
+        c.save();
+        drop(c);
+        self.core.toast(if n == 1 { "Dossier de films trouvé, je cherche les films".into() } else { format!("{n} dossiers de films trouvés, je cherche les films") });
+        true
+    }
 
     fn rebuild(&self) {
         let states = self.core.states.lock().unwrap().clone();
@@ -345,7 +370,7 @@ impl Worker {
 
     fn handle(&mut self, job: Job) {
         match job {
-            Job::Scan(_) | Job::Rebuild => self.rebuild(),
+            Job::Scan(_) | Job::Find | Job::Rebuild => self.rebuild(),
             Job::Photos(list) => {
                 self.db.photos.extend(list);
                 store::save("bibliotheque.json", &self.db);

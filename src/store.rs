@@ -22,6 +22,8 @@ pub fn img_path(name: &str) -> PathBuf {
 #[serde(default)]
 pub struct Config {
     pub folders: Vec<String>,
+    /// Chercher tout seul les dossiers de films tant qu'il n'y en a aucun
+    pub find_folders: bool,
     pub port: u16,
     /// "fr" = version française d'abord, "vo" = piste par défaut du fichier
     pub audio: String,
@@ -42,7 +44,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            folders: vec![], port: 8790, audio: "fr".into(), volume: 80, sub_scale: 1.0, sub_style: 0, fullscreen: true, subs_online: true,
+            folders: vec![], find_folders: true, port: 8790, audio: "fr".into(), volume: 80, sub_scale: 1.0, sub_style: 0, fullscreen: true, subs_online: true,
             lan_ip: String::new(), tmdb_key: String::new(), remote_token: String::new(), tidy_mode: "lien".into(), tidy_auto: false,
         }
     }

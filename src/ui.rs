@@ -564,6 +564,10 @@ impl eframe::App for App {
     /// Appelé même si la fenêtre est cachée derrière le film.
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         while let Ok(m) = self.rx.try_recv() { self.message(m, ctx) }
+        if crate::update::state() == crate::update::State::Ready && !self.core.player().active() {
+            crate::update::ask_restart();
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
         #[cfg(debug_assertions)]
         self.play_script(ctx);
         let field = self.typing().map(|l| (l.to_string(), self.view().text.clone()));

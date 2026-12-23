@@ -129,12 +129,14 @@ impl Drop for Slot {
 }
 
 pub fn start(core: Arc<Core>) {
+    std::thread::spawn(move || serve(core));
+}
+
+fn serve(core: Arc<Core>) {
     let port = core.cfg.lock().unwrap().port;
-    let server = match Server::http(("0.0.0.0", port)) {
-        Ok(s) => Arc::new(s),
-        // À VÉRIFIER : libellé exact du message quand le port est pris.
-        Err(_) => return core.toast("Le port de la télécommande est déjà pris"),
-    };
+    // Après une mise à jour, l'ancienne version met un instant à libérer le port.
+    let server = (0..20).find_map(|_| Server::http(("0.0.0.0", port)).map_err(|_| std::thread::sleep(Duration::from_millis(300))).ok());
+    let Some(server) = server.map(Arc::new) else { return core.toast("Le port de la télécommande est déjà pris") };
     for _ in 0..12 {
         let (server, core) = (server.clone(), core.clone());
         std::thread::spawn(move || loop {

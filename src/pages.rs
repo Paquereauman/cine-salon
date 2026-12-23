@@ -1079,18 +1079,35 @@ impl App {
         let row_w = 1000.0;
         let step = 74.0;
         let mut y = 20.0;
+        use crate::update::{self, State, VERSION};
+        let state = update::state();
+        let (label, value) = match &state {
+            State::Available(n) => (format!("Mise à jour {} disponible", n.version), "Installer"),
+            State::Loading(v) => (format!("Mise à jour {v}"), "Téléchargement…"),
+            State::Ready => ("Mise à jour installée".into(), "Redémarrage…"),
+            State::Checking => (format!("Mise à jour (version {VERSION})"), "Je regarde…"),
+            State::Current => (format!("Mise à jour (version {VERSION})"), "À jour"),
+            _ => (format!("Mise à jour (version {VERSION})"), "Chercher"),
+        };
+        pen.setting("Mise à jour", r(90.0, y, row_w, 64.0), &label, value, |a| update::press(&a.core));
+        y += step;
         for folder in &cfg.folders {
             let f = folder.clone();
             pen.setting(&format!("dossier/{f}"), r(90.0, y, row_w, 64.0), folder, "Retirer", move |a| {
                 if a.confirm(&format!("retirer/{f}"), "Appuie encore pour retirer ce dossier") {
                     let f2 = f.clone();
-                    a.config(|c| c.folders.retain(|x| x != &f2));
+                    a.config(|c| { c.folders.retain(|x| x != &f2); c.find_folders = false; });
                     let _ = a.core.jobs.send(Job::Scan(false));
                     a.say("Dossier retiré");
                 }
             });
             y += step;
         }
+        pen.setting("Détecter mes dossiers", r(90.0, y, row_w, 64.0), "Détecter mes dossiers de films", "Chercher", |a| {
+            let _ = a.core.jobs.send(Job::Find);
+            a.say("Je cherche sur les disques");
+        });
+        y += step;
         pen.setting("Ajouter un dossier", r(90.0, y, row_w, 64.0), "Ajouter un dossier", "Choisir", |a| a.browse(PathBuf::new()));
         y += step;
         pen.setting("Ajouter un dossier réseau", r(90.0, y, row_w, 64.0), "Ajouter un dossier réseau", "Saisir", |a| a.push(Page::Path));

@@ -1,0 +1,80 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-22.04, bin: cine-salon, asset: cine-salon-linux }
+          - { os: windows-latest, bin: cine-salon.exe, asset: cine-salon.exe }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - shell: bash
+        run: cp target/release/${{ matrix.bin }} ${{ matrix.asset }}
+      - uses: actions/upload-artifact@v4
+        with: { name: '${{ matrix.asset }}', path: '${{ matrix.asset }}', if-no-files-found: error }
+
+  # Installation réelle sur Fedora, la base de Nobara.
+  fedora:
+    needs: build
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: cine-salon-linux }
+      - run: |
+          dnf install -y sudo xorg-x11-server-Xvfb mesa-dri-drivers mesa-libGL mesa-libEGL libxkbcommon libxkbcommon-x11 libX11 libXcursor libXi libXrandr procps-ng curl
+          useradd -m bat && echo 'bat ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/bat
+          for f in 'Movies/Alien (1979)/Alien.1979.1080p.mkv' 'Films_Organises/Amélie (2001).mkv' 'Other/prive.mkv'; do
+            mkdir -p "/run/media/bat/DISQUE/$(dirname "$f")"; truncate -s 700M "/run/media/bat/DISQUE/$f"
+          done
+          mkdir /tmp/essai && cp installer-nobara.sh cine-salon-linux /tmp/essai && chown -R bat /run/media/bat /tmp/essai
+      - name: Installer
+        run: sudo -iu bat bash /tmp/essai/installer-nobara.sh </dev/null
+      - name: Dossiers détectés
+        run: |
+          sudo -iu bat .local/bin/cine-salon --scan | tee scan.txt
+          grep -qx 'DOSSIER /run/media/bat/DISQUE/Movies' scan.txt
+          grep -qx 'DOSSIER /run/media/bat/DISQUE/Films_Organises' scan.txt
+          test "$(grep -c ^DOSSIER scan.txt)" = 2
+          grep -q '^2 films' scan.txt
+      - name: Ouvrir la fenêtre
+        run: |
+          code=0
+          sudo -iu bat env LIBGL_ALWAYS_SOFTWARE=1 timeout 15 xvfb-run -a .local/bin/cine-salon || code=$?
+          test "$code" = 124
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: fedora
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { merge-multiple: true }
+      - run: gh release create "$GITHUB_REF_NAME" cine-salon-linux cine-salon.exe installer-nobara.sh --verify-tag --generate-notes
+        env: { GH_TOKEN: '${{ github.token }}' }
+
+  # La version publiée s'installe et se met à jour comme chez l'utilisateur.
+  published:
+    needs: publish
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    steps:
+      - run: |
+          dnf install -y sudo curl && useradd -m bat && echo 'bat ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/bat
+          sudo -iu bat bash -c 'curl -fLO https://github.com/Paquereauman/cine-salon/releases/latest/download/installer-nobara.sh && bash installer-nobara.sh </dev/null && .local/bin/cine-salon --update --force && .local/bin/cine-salon --version'

@@ -7,9 +7,10 @@
 - Suggests clean names and folders for new files, never touching anything without your approval, with undo
 - Subtitles: size, offset, track choice, and automatic online search when none are found
 - Phone remote on the local network, protected by a code in the QR link
-- Optional start with the computer
+- Finds your movie folders on its own, optional start with the computer
+- One-click updates from the GitHub releases
 
-Install: run `./installer-nobara.sh` on Nobara / Fedora, or `installer-windows.ps1` on Windows (needs Rust). Details below, in French.
+Install on Nobara / Fedora: download `installer-nobara.sh` from the [latest release](https://github.com/Paquereauman/cine-salon/releases/latest) and run `bash installer-nobara.sh`. On Windows: get `cine-salon.exe` from the same page (needs [mpv](https://mpv.io)), or build it with `installer-windows.ps1`. Details below, in French.
 
 ---
 
@@ -20,11 +21,11 @@ Bibliothèque de films en Rust pour le salon : mpv lit les vidéos, et la manett
 ### Linux (Nobara / Fedora)
 
 ```bash
-chmod +x installer-nobara.sh
-./installer-nobara.sh
+curl -fLO https://github.com/Paquereauman/cine-salon/releases/latest/download/installer-nobara.sh
+bash installer-nobara.sh
 ```
 
-À lancer en utilisateur normal (le script refuse root), depuis une copie de ce dossier. Le script installe avec `dnf` ce qui manque (mpv, et de quoi compiler), puis compile avec `cargo`. Si un programme déjà compilé nommé `cine-salon-linux` se trouve à côté du script, il est utilisé tel quel, sans compilation. Le programme est copié dans `~/.local/bin/cine-salon` et « Ciné Salon » apparaît dans le menu des applications. Si firewalld est actif, le script propose d'ouvrir `8790/tcp` pour le téléphone. Relançable sans danger.
+À lancer en utilisateur normal (le script refuse root). Le script installe mpv s'il manque et télécharge la dernière version publiée ; un programme nommé `cine-salon-linux` placé à côté du script est utilisé à la place. Le programme est copié dans `~/.local/bin/cine-salon` et « Ciné Salon » apparaît dans le menu des applications. Si firewalld est actif, le script propose d'ouvrir `8790/tcp` pour le téléphone. Relançable sans danger.
 
 ### Windows
 
@@ -38,7 +39,11 @@ Le script vérifie mpv (installation par Scoop ou winget si besoin), compile ave
 
 ## Premier lancement
 
-Lancez « Ciné Salon » depuis le menu (ou `cine-salon` en ligne de commande). L'application s'ouvre en plein écran (F11 pour en sortir) avec une bibliothèque vide : allez dans **Réglages** pour ajouter un dossier de films.
+Lancez « Ciné Salon » depuis le menu (ou `cine-salon` en ligne de commande). L'application s'ouvre en plein écran (F11 pour en sortir) et cherche elle-même les dossiers de films (« Films », « Movies »…) sur les disques branchés et dans le dossier personnel. **Réglages** permet d'en ajouter ou d'en retirer.
+
+## Mettre à jour
+
+**Réglages > Mise à jour** : Ciné Salon regarde sur GitHub, télécharge la nouvelle version, vérifie son empreinte puis redémarre. Il prévient aussi tout seul quand une version est disponible. En ligne de commande : `cine-salon --update`.
 
 Pour qu'il s'ouvre tout seul à l'ouverture de votre session : **Réglages > Démarrer avec l'ordinateur**.
 

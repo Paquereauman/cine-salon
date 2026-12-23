@@ -12,34 +12,26 @@ applications_dir="$HOME/.local/share/applications"
 desktop_file="$applications_dir/cine-salon.desktop"
 app_bin="$bin_dir/cine-salon"
 
-packages=(mpv)
-# Sans programme déjà compilé à côté du script, il faut de quoi le compiler.
-if [ ! -f "$script_dir/cine-salon-linux" ]; then
-  packages+=(gcc pkgconf-pkg-config systemd-devel)
-fi
-missing=()
-for package in "${packages[@]}"; do
-  rpm -q "$package" >/dev/null 2>&1 || missing+=("$package")
-done
-if [ ! -f "$script_dir/cine-salon-linux" ] && ! command -v cargo >/dev/null 2>&1; then
-  missing+=(cargo)
-fi
-if ((${#missing[@]} > 0)); then
-  echo "Installation des paquets manquants : ${missing[*]}"
-  sudo dnf install -y "${missing[@]}"
+if ! rpm -q mpv >/dev/null 2>&1; then
+  echo "Installation du lecteur mpv…"
+  sudo dnf install -y mpv
 fi
 
 mkdir -p "$bin_dir" "$applications_dir"
 
+# Programme déjà compilé à côté du script, sinon la dernière version publiée sur GitHub.
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
 if [ -f "$script_dir/cine-salon-linux" ]; then
-  source_bin="$script_dir/cine-salon-linux"
+  cp "$script_dir/cine-salon-linux" "$tmp/cine-salon"
 else
-  build_dir="$HOME/.cache/cine-salon-build"
-  CARGO_TARGET_DIR="$build_dir" cargo build --release --manifest-path "$script_dir/Cargo.toml"
-  source_bin="$build_dir/release/cine-salon"
+  echo "Téléchargement de Ciné Salon…"
+  curl -fL --retry 3 --progress-bar -o "$tmp/cine-salon" "https://github.com/Paquereauman/cine-salon/releases/latest/download/cine-salon-linux"
 fi
-
-install -m 0755 "$source_bin" "$app_bin"
+chmod 0755 "$tmp/cine-salon"
+"$tmp/cine-salon" --version >/dev/null   # un fichier abîmé n'est pas installé
+install -m 0755 "$tmp/cine-salon" "$app_bin.new"
+mv -f "$app_bin.new" "$app_bin"          # fonctionne même si Ciné Salon est ouvert
 
 cat > "$desktop_file" <<EOF
 [Desktop Entry]
@@ -64,4 +56,4 @@ if command -v firewall-cmd >/dev/null 2>&1 && [ "$(firewall-cmd --state 2>/dev/n
   fi
 fi
 
-echo "Ciné Salon est installé : $app_bin"
+echo "Ciné Salon est installé. Ouvre-le depuis le menu des applications."

@@ -9,7 +9,7 @@ pub fn enabled() -> bool { ON.load(Ordering::Relaxed) }
 
 /// Renvoie faux si le système a refusé.
 pub fn set(on: bool) -> bool {
-    let done = std::env::current_exe().is_ok_and(|exe| sys::set(NAME, on, &exe.to_string_lossy()));
+    let done = sys::set(NAME, on, &crate::update::EXE.to_string_lossy());
     ON.store(sys::enabled(NAME), Ordering::Relaxed);
     done && enabled() == on
 }
