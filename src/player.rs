@@ -6,9 +6,13 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Mémorise que le lecteur système n'a pas su décoder une vidéo et que Flatpak doit passer en premier.
+static PREFER_BOXED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Default)]
 pub struct Request {
@@ -95,12 +99,24 @@ impl Player {
                 *snap.lock().unwrap() = Some(Snapshot { id: req.id.clone(), title: req.title.clone(), volume: req.volume, ..Default::default() });
                 changed();
                 let mut req = req;
-                let mut way = Way::Fast;
+                let missing_decoders = matches!(crate::codecs::state(), crate::codecs::State::Known(h) if !h.decoders);
+                let mut way = if mpv::flatpak() && (PREFER_BOXED.load(Ordering::Relaxed) || missing_decoders) {
+                    Way::Boxed
+                } else {
+                    Way::Fast
+                };
                 let r = loop {
                     round += 1;
                     let mut r = session(&req, way, round, &tx, &rx, &snap, &report, &changed, &mut next);
                     if r.error.is_none() || next.is_some() || !Path::new(&req.file).exists() { break r }
-                    let Some(w) = way.next() else { r.error = Some(UNREADABLE.into()); break r };
+                    // Si le lecteur système manque de décodeur vidéo, inutile de retenter le même en logiciel : bascule directe sur Flatpak.
+                    let w = if way == Way::Fast && r.error.as_deref() == Some("Aucune image") && mpv::flatpak() {
+                        PREFER_BOXED.store(true, Ordering::Relaxed);
+                        Some(Way::Boxed)
+                    } else {
+                        way.next()
+                    };
+                    let Some(w) = w else { r.error = Some(UNREADABLE.into()); break r };
                     way = w;
                     req.start = r.pos;
                 };
@@ -144,6 +160,10 @@ impl Way {
 const FINER: [(&str, &str, &str); 5] = [("scale", "spline36", "bilinear"), ("dscale", "mitchell", "bilinear"), ("correct-downscaling", "yes", "no"),
     ("sigmoid-upscaling", "yes", "no"), ("deband", "yes", "no")];
 const UNREADABLE: &str = if cfg!(target_os = "linux") { "Ce film ne peut pas être lu : essaie Réglages, Codecs vidéo" } else { "Ce fichier ne peut pas être lu" };
+
+fn has_video_params(v: &Value) -> bool {
+    v["w"].as_f64().is_some_and(|w| w > 0.0)
+}
 
 /// `sid` retenu quand la piste choisie est un sous-titre téléchargé : son numéro change d'une fois à l'autre.
 const ONLINE: i64 = 9999;
@@ -237,11 +257,11 @@ fn session(req: &Request, way: Way, round: u64, tx: &Sender<Msg>, rx: &Receiver<
             Err(RecvTimeoutError::Disconnected) => break,
         }
         // Le son avance mais aucune image n'est sortie : décodeur absent ou pilote en panne.
-        if error.is_none() && s.no_picture() && s.pos > req.start + 4.0 {
+        if error.is_none() && s.no_picture() && s.pos > req.start + 2.5 {
             error = Some("Aucune image".to_string());
             s.mpv.call(json!(["quit"]));
         }
-        if light && s.props.contains_key("video-params") {
+        if light && s.has_picture() {
             let count = s.num("frame-drop-count", 0.0);
             if finer.is_none() {
                 finer = Some(s.props["video-params"]["w"].as_f64().unwrap_or(0.0) <= 2600.0);
@@ -253,7 +273,7 @@ fn session(req: &Request, way: Way, round: u64, tx: &Sender<Msg>, rx: &Receiver<
                 drops = (Instant::now(), count);
             }
         }
-        if !slow_told && s.pos > req.start + 3.0 && s.props.contains_key("video-params") {
+        if !slow_told && s.pos > req.start + 3.0 && s.has_picture() {
             slow_told = true;
             let heavy = s.props["video-params"]["w"].as_f64().unwrap_or(0.0) > 2500.0;
             if heavy && s.props.get("hwdec-current").is_none_or(|h| h == "no") {
@@ -452,9 +472,13 @@ impl Session {
         for (name, fine, light) in FINER { self.mpv.call(json!(["set", name, if on { fine } else { light }])); }
     }
 
-    /// `video-params` n'arrive qu'avec la première image décodée.
+    /// `video-params` peut valoir `null` quand le décodeur échoue ; seule une vraie largeur compte.
+    fn has_picture(&self) -> bool {
+        self.props.get("video-params").is_some_and(has_video_params)
+    }
+
     fn no_picture(&self) -> bool {
-        !self.props.contains_key("video-params") && self.tracks("video").iter().any(|t| t["albumart"] != true && t["image"] != true)
+        !self.has_picture() && self.tracks("video").iter().any(|t| t["albumart"] != true && t["image"] != true)
     }
 
     fn snapshot(&self, id: &str) -> Snapshot {
@@ -1009,6 +1033,14 @@ mod tests {
         println!("{:#?}", p.snap.lock().unwrap().as_ref().unwrap().subs);
         p.act("stop", 0.0, "telephone");
         rx.iter().find(|r| r.done).unwrap();
+    }
+
+    #[test]
+    fn detecte_image_absente_ou_nulle() {
+        assert!(!has_video_params(&Value::Null));
+        assert!(!has_video_params(&json!({})));
+        assert!(!has_video_params(&json!({"w": 0, "h": 0})));
+        assert!(has_video_params(&json!({"w": 3840, "h": 2160})));
     }
 
     #[test]

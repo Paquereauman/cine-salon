@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <radialGradient id="glow" cx="50%" cy="46%" r="48%">
+      <stop offset="0%" stop-color="#FF7A59" stop-opacity="0.34"/>
+      <stop offset="65%" stop-color="#FF7A59" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#0D1417" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#172227"/>
+      <stop offset="100%" stop-color="#0B1114"/>
+    </linearGradient>
+    <linearGradient id="play" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FF9B7D"/>
+      <stop offset="100%" stop-color="#F26242"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded app tile -->
+  <rect x="12" y="12" width="232" height="232" rx="56" fill="url(#bg)"/>
+  <rect x="12" y="12" width="232" height="232" rx="56" fill="url(#glow)"/>
+  <rect x="13" y="13" width="230" height="230" rx="55" fill="none" stroke="#EEF3EF" stroke-opacity="0.14" stroke-width="2"/>
+
+  <!-- Subtle widescreen cinema frame -->
+  <rect x="44" y="64" width="168" height="114" rx="18" fill="none" stroke="#EEF3EF" stroke-opacity="0.22" stroke-width="5"/>
+
+  <!-- Play triangle -->
+  <path d="M108 93.5 C108 88.2 113.8 85 118.4 87.8 L161.2 114.3 C165.5 117 165.5 123 161.2 125.7 L118.4 152.2 C113.8 155 108 151.8 108 146.5 Z"
+        fill="url(#play)"/>
+
+  <!-- Subtle bottom bar (sofa / screen stand hint) -->
+  <rect x="86" y="192" width="84" height="7" rx="3.5" fill="#EEF3EF" fill-opacity="0.55"/>
+</svg>

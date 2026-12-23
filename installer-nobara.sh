@@ -32,11 +32,15 @@ mv -f "$app_bin.new" "$app_bin"          # fonctionne même si Ciné Salon est o
 echo "Lecteur et codecs vidéo : installation et mise à jour…"
 "$app_bin" --codecs || echo "Les codecs sont incomplets : réessaie plus tard dans Réglages, Codecs vidéo." >&2
 
+"$app_bin" --install-icon || true
+
 cat > "$desktop_file" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Ciné Salon
 Exec=$app_bin
+Icon=cine-salon
+StartupWMClass=cine-salon
 Categories=AudioVideo;Video;
 Terminal=false
 EOF

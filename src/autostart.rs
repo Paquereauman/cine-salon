@@ -44,7 +44,7 @@ mod sys {
         let f = file(name);
         if !on { return !f.exists() || std::fs::remove_file(f).is_ok() }
         let _ = std::fs::create_dir_all(f.parent().unwrap());
-        std::fs::write(f, format!("[Desktop Entry]\nType=Application\nName=Ciné Salon\nExec=\"{exe}\"\nTerminal=false\n")).is_ok()
+        std::fs::write(f, format!("[Desktop Entry]\nType=Application\nName=Ciné Salon\nExec=\"{exe}\"\nIcon=cine-salon\nStartupWMClass=cine-salon\nTerminal=false\n")).is_ok()
     }
 }
 

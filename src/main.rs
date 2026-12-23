@@ -21,11 +21,44 @@ mod tidy;
 mod ui;
 mod update;
 
+const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+#[cfg(not(windows))]
+const ICON_SVG: &[u8] = include_bytes!("../assets/icon.svg");
+
+fn load_icon() -> Option<eframe::egui::IconData> {
+    let img = image::load_from_memory(ICON_PNG).ok()?.into_rgba8();
+    let (width, height) = img.dimensions();
+    Some(eframe::egui::IconData { rgba: img.into_raw(), width, height })
+}
+
+#[cfg(not(windows))]
+fn install_icon(force: bool) {
+    let base = std::env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()).map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"));
+    let hicolor = base.join("icons/hicolor");
+    let png = hicolor.join("256x256/apps/cine-salon.png");
+    let svg = hicolor.join("scalable/apps/cine-salon.svg");
+    let mut changed = false;
+    for (path, bytes) in [(&png, ICON_PNG), (&svg, ICON_SVG)] {
+        if !force && path.exists() { continue }
+        if let Some(p) = path.parent() { let _ = std::fs::create_dir_all(p); }
+        if std::fs::write(path, bytes).is_ok() { changed = true }
+    }
+    if changed {
+        let _ = std::process::Command::new("gtk-update-icon-cache").args(["-f", "-t"]).arg(&hicolor)
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    }
+}
+
+#[cfg(windows)]
+fn install_icon(_force: bool) {}
+
 fn main() {
     update::init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--version") => return println!("{}", update::VERSION),
+        Some("--install-icon") => return install_icon(true),
         Some("--update") => match update::command_line(args.iter().any(|a| a == "--force")) {
             Ok(s) => return println!("{s}"),
             Err(e) => { eprintln!("{e}"); std::process::exit(1) }
@@ -37,6 +70,7 @@ fn main() {
         _ => {}
     }
     if args.first().map(String::as_str) == Some("--scan") { return scan_report() }
+    install_icon(false);
 
     let (core, rx) = core::Core::start();
     remote::start(core.clone());
@@ -45,9 +79,10 @@ fn main() {
     update::start(core.clone());
     codecs::start(core.clone());
     let full = core.cfg.lock().unwrap().fullscreen && std::env::var("CINE_SCRIPT").is_err();
-    let window = eframe::egui::ViewportBuilder::default().with_title("Ciné Salon").with_app_id("cine-salon")
+    let mut window = eframe::egui::ViewportBuilder::default().with_title("Ciné Salon").with_app_id("cine-salon")
         .with_inner_size([1280.0, 720.0]).with_min_inner_size([640.0, 360.0]).with_fullscreen(full)
         .with_active(std::env::var("CINE_SCRIPT").is_err());
+    if let Some(icon) = load_icon() { window = window.with_icon(icon); }
     #[allow(unused_mut)]
     let mut options = eframe::NativeOptions { viewport: window, ..Default::default() };
     // essais automatiques : hors de l'écran, pour ne gêner personne
