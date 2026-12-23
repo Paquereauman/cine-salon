@@ -80,11 +80,12 @@ fn main() {
     codecs::start(core.clone());
     let full = core.cfg.lock().unwrap().fullscreen && std::env::var("CINE_SCRIPT").is_err();
     let mut window = eframe::egui::ViewportBuilder::default().with_title("Ciné Salon").with_app_id("cine-salon")
-        .with_inner_size([1280.0, 720.0]).with_min_inner_size([640.0, 360.0]).with_fullscreen(full)
+        .with_min_inner_size([640.0, 360.0]).with_fullscreen(full)
         .with_active(std::env::var("CINE_SCRIPT").is_err());
+    if !full { window = window.with_inner_size([1280.0, 720.0]); }
     if let Some(icon) = load_icon() { window = window.with_icon(icon); }
     #[allow(unused_mut)]
-    let mut options = eframe::NativeOptions { viewport: window, ..Default::default() };
+    let mut options = eframe::NativeOptions { viewport: window, persist_window: false, ..Default::default() };
     // essais automatiques : hors de l'écran, pour ne gêner personne
     #[cfg(debug_assertions)]
     if std::env::var("CINE_SCRIPT").is_ok() { options.viewport = options.viewport.with_position([-4000.0, 100.0]).with_taskbar(false) }

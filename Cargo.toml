@@ -1,6 +1,6 @@
 [package]
 name = "cine-salon"
-version = "1.2.12"
+version = "1.2.13"
 edition = "2021"
 description = "Bibliothèque de films pour le salon : manette, téléphone, mpv"
 
@@ -20,6 +20,9 @@ tiny_http = "0.12"
 cpal = "0.18"
 if-addrs = "0.16"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = 3

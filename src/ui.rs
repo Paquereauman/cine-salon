@@ -103,6 +103,10 @@ fn load_fonts(ctx: &Context) {
 impl App {
     pub fn new(ctx: &Context, core: Arc<Core>, rx: Receiver<Ui>) -> App {
         load_fonts(ctx);
+        // Sous Windows (eframe/winit), with_fullscreen(true) peut être ignoré à la création du HWND : on le redemande juste après.
+        if core.cfg.lock().unwrap().fullscreen && std::env::var("CINE_SCRIPT").is_err() {
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+        }
         let c = ctx.clone();
         let _ = core.wake.set(Box::new(move || c.request_repaint()));
         let now = Instant::now();
