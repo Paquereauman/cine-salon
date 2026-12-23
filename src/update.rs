@@ -6,7 +6,8 @@ use std::sync::{atomic::{AtomicBool, Ordering}, Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-const LATEST: &str = "https://api.github.com/repos/Paquereauman/cine-salon/releases/latest";
+/// Les fichiers publiés, et non l'API de GitHub : elle se bloque après 60 demandes par heure et par adresse.
+const SITE: &str = "https://github.com/Paquereauman/cine-salon/releases";
 const ASSET: &str = if cfg!(windows) { "cine-salon.exe" } else { "cine-salon-linux" };
 const LIMIT: u64 = 200 << 20;
 
@@ -103,17 +104,18 @@ fn get(url: &str, limit: u64, secs: u64) -> Result<Vec<u8>, String> {
 }
 
 fn release() -> Result<Release, String> {
-    let v = serde_json::from_slice(&get(LATEST, 4 << 20, 40)?).map_err(|_| "Réponse de GitHub illisible")?;
-    parse(&v).ok_or_else(|| "Cette version n'a pas de programme pour ce PC".into())
+    let text = String::from_utf8_lossy(&get(&format!("{SITE}/latest/download/version.txt"), 1 << 16, 40)?).to_string();
+    parse(&text).ok_or_else(|| "Cette version n'a pas de programme pour ce PC".into())
 }
 
-fn parse(v: &serde_json::Value) -> Option<Release> {
-    let a = v["assets"].as_array()?.iter().find(|a| a["name"] == ASSET)?;
-    Some(Release {
-        version: v["tag_name"].as_str()?.trim_start_matches('v').into(),
-        url: a["browser_download_url"].as_str()?.into(),
-        sha256: a["digest"].as_str()?.strip_prefix("sha256:")?.to_lowercase(),
-    })
+/// Première ligne : la version. Ensuite, le format de `sha256sum` : empreinte puis nom du fichier.
+fn parse(text: &str) -> Option<Release> {
+    let version = text.lines().next()?.trim().trim_start_matches('v').to_string();
+    let sha256 = text.lines().skip(1).find_map(|l| {
+        let (sum, name) = l.split_once(char::is_whitespace)?;
+        (name.trim_start_matches([' ', '*']).trim_end() == ASSET && sum.len() == 64).then(|| sum.to_lowercase())
+    })?;
+    Some(Release { url: format!("{SITE}/download/v{version}/{ASSET}"), version, sha256 })
 }
 
 fn newer(a: &str, b: &str) -> bool {
@@ -164,10 +166,12 @@ mod tests {
 
     #[test]
     fn lit_une_version() {
-        let mut v = serde_json::json!({"tag_name": "v1.2.0", "assets": [{"name": "autre"}, {"name": ASSET, "browser_download_url": "https://x/y", "digest": "sha256:AB"}]});
-        assert_eq!(parse(&v), Some(Release { version: "1.2.0".into(), url: "https://x/y".into(), sha256: "ab".into() }));
-        v["assets"][1]["digest"] = serde_json::Value::Null;      // sans empreinte, on n'installe pas
-        assert_eq!(parse(&v), None);
+        let sum = "AB".repeat(32);
+        let r = parse(&format!("v1.2.0\n{sum}  autre\n{sum}  {ASSET}\n")).unwrap();
+        assert_eq!((r.version.as_str(), r.sha256), ("1.2.0", sum.to_lowercase()));
+        assert!(r.url.ends_with(&format!("/releases/download/v1.2.0/{ASSET}")));
+        assert_eq!(parse(&format!("v1.2.0\n{sum}  autre\n")), None);
+        assert_eq!(parse(&format!("v1.2.0\nabc  {ASSET}\n")), None);      // sans empreinte complète, on n'installe pas
     }
 
     #[test]
