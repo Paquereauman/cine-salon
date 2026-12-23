@@ -109,7 +109,7 @@ impl Mpv {
     }
 
     /// Attend la fin du processus, le tue s'il traîne.
-    pub fn finish(mut self) -> Option<i32> {
+    pub fn finish(&mut self) -> Option<i32> {
         let limit = Instant::now() + Duration::from_secs(5);
         let code = loop {
             match self.child.try_wait() {

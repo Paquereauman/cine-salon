@@ -109,15 +109,10 @@ impl Player {
                 let r = loop {
                     round += 1;
                     let mut r = session(&req, way, round, &tx, &rx, &snap, &report, &changed, &mut next);
+                    // le Flatpak a réussi là où le lecteur système a échoué : il passe en premier pour les films suivants
+                    if way == Way::Boxed && r.error.is_none() { PREFER_BOXED.store(true, Ordering::Relaxed) }
                     if r.error.is_none() || next.is_some() || !Path::new(&req.file).exists() { break r }
-                    // Si le lecteur système manque de décodeur vidéo, inutile de retenter le même en logiciel : bascule directe sur Flatpak.
-                    let w = if way == Way::Fast && r.error.as_deref() == Some("Aucune image") && mpv::flatpak() {
-                        PREFER_BOXED.store(true, Ordering::Relaxed);
-                        Some(Way::Boxed)
-                    } else {
-                        way.next()
-                    };
-                    let Some(w) = w else { r.error = Some(UNREADABLE.into()); break r };
+                    let Some(w) = way.next() else { r.error = Some(UNREADABLE.into()); break r };
                     way = w;
                     req.start = r.pos;
                 };
@@ -281,7 +276,7 @@ fn arguments(r: &Request, way: Way) -> Vec<String> {
     let mut a: Vec<String> = ["--no-config", "--force-window=immediate", "--idle=no", "--keep-open=no", "--osc=no", "--osd-level=0",
         "--osd-bar=no", "--input-default-bindings=no", "--input-vo-keyboard=yes", "--cache=yes",
         "--demuxer-max-bytes=300MiB", "--demuxer-max-back-bytes=150MiB", "--demuxer-readahead-secs=60", "--cache-pause-wait=1", "--hr-seek=no",
-        "--sub-auto=fuzzy", "--sub-file-paths=Subs:subs:Sous-titres",
+        "--sub-auto=fuzzy", if cfg!(windows) { "--sub-file-paths=Subs;Sous-titres" } else { "--sub-file-paths=Subs:subs:Sous-titres" },
         "--slang=fr,fre,fra,fr-FR", "--subs-with-matching-audio=forced", "--sub-font-size=44", "--cursor-autohide=1500",
         "--volume-max=150", "--load-scripts=no"].map(String::from).to_vec();
     a.extend(way.options().iter().map(|s| s.to_string()));
@@ -323,7 +318,7 @@ fn session(req: &Request, way: Way, round: u64, tx: &Sender<Msg>, rx: &Receiver<
     };
     let mut first: Option<Duration> = None;
     let mut s = Session {
-        mpv, props: HashMap::new(), title: req.title.clone(), menu: vec![], show: now + Duration::from_secs(5), vol: now, quit: now, toast: None,
+        mpv, props: HashMap::new(), title: req.title.clone(), menu: vec![], show: Instant::now() + Duration::from_secs(5), vol: now, quit: now, toast: None,
         pad: true, style: req.sub_style, aspect: 0, zones: vec![], width: 1280.0, buf: String::new(), sent: String::new(), mouse: None, pos: req.start, sub_pos: 100.0,
         tx: tx.clone(), round, imdb: req.id.clone(), file: req.file.clone(), subs_online: req.subs_online,
         sid: req.sid, subs_searching: None, subs_found: HashMap::new(), show_fps: false, drawings: 0, jump: 0.0, jumped: now, held: None,
@@ -393,7 +388,6 @@ fn session(req: &Request, way: Way, round: u64, tx: &Sender<Msg>, rx: &Receiver<
         // Le son avance mais aucune image n'est sortie : décodeur absent ou pilote en panne.
         if error.is_none() && s.no_picture() && s.pos > req.start + 2.5 && opened.is_some_and(|t| t.elapsed() > Duration::from_secs(4)) {
             error = Some("Aucune image".to_string());
-            s.pos = req.start;                                 // l'essai suivant reprend au bon endroit
             s.mpv.call(json!(["quit"]));
         }
         if light && s.has_picture() {
@@ -402,7 +396,7 @@ fn session(req: &Request, way: Way, round: u64, tx: &Sender<Msg>, rx: &Receiver<
                 finer = Some(s.props["video-params"]["w"].as_f64().unwrap_or(0.0) <= 2600.0);
                 if finer == Some(true) { s.finer(true) }
                 drops = (Instant::now(), count);
-            } else if s.busy() || first.is_some_and(|f| now.elapsed() < f + Duration::from_secs(6)) {
+            } else if s.overlay() || first.is_some_and(|f| now.elapsed() < f + Duration::from_secs(6)) {
                 // démarrage, changement de fréquence, saut ou menu : ces pertes-là ne disent rien de la carte graphique
                 drops = (Instant::now(), count);
             } else if drops.0.elapsed() > Duration::from_secs(5) {
@@ -438,13 +432,14 @@ fn session(req: &Request, way: Way, round: u64, tx: &Sender<Msg>, rx: &Receiver<
         }
     }
     if eof && s.no_picture() { (eof, error) = (false, Some("Aucune image".to_string())) }
+    if error.as_deref() == Some("Aucune image") { s.pos = req.start } // l'essai suivant reprend au bon endroit
     let mut r = Report { done: true, eof, error, ..s.report(&req.id) };
-    let line = s.measures(way, first, now.elapsed(), finer, r.error.as_deref());
+    let total = now.elapsed();
+    drop(screen_mode);                                         // l'écran retrouve sa fréquence sans attendre la fin de mpv
     // Affichage refusé ou pilote en panne : mpv s'arrête sans événement, seul son code de sortie le dit.
     let code = s.mpv.finish();
-    drop(screen_mode);
-    log_line(&line);
     if !r.eof && r.error.is_none() && code.is_some_and(|c| c != 0) { r.error = Some("Le lecteur s'est arrêté".into()) }
+    log_line(&s.measures(way, first, total, finer, r.error.as_deref()));
     r
 }
 
@@ -587,7 +582,7 @@ struct Session {
     jump: f64,
     jumped: Instant,
     /// Flèche du clavier maintenue : depuis quand, et dernière répétition.
-    held: Option<(Instant, Instant)>,
+    held: Option<(bool, Instant, Instant)>,
 }
 
 /// Bouton maintenu : au plus un saut toutes les 200 ms, le temps qu'une image 4K s'affiche entre deux.
@@ -680,9 +675,10 @@ impl Session {
     fn awake(&mut self, s: f64) { self.show = self.show.max(Instant::now() + Duration::from_secs_f64(s)) }
     fn say(&mut self, s: impl Into<String>, d: f64) { self.toast = Some((s.into(), Instant::now() + Duration::from_secs_f64(d))) }
     fn visible(&self) -> bool { Instant::now() < self.show || self.yes("pause") }
-    fn busy(&self) -> bool {
+    fn busy(&self) -> bool { self.overlay() || self.show_fps }
+    fn overlay(&self) -> bool {
         let n = Instant::now();
-        !self.menu.is_empty() || n < self.show || n < self.vol || self.toast.is_some() || !self.sent.is_empty() || self.show_fps
+        !self.menu.is_empty() || n < self.show || n < self.vol || self.toast.is_some() || !self.sent.is_empty()
     }
     fn volume(&mut self, d: f64) {
         if d > 0.0 && self.yes("mute") { self.set("mute", false) }
@@ -820,17 +816,22 @@ impl Session {
         if self.jump == 0.0 || self.jumped.elapsed() < JUMP_PACE { return }
         let d = std::mem::take(&mut self.jump);
         self.jumped = Instant::now();
+        // un saut trop long ne doit pas terminer le film
+        let left = self.num("duration", 0.0) - 5.0 - self.pos;
+        let d = if self.num("duration", 0.0) > 0.0 { d.min(left.max(0.0)) } else { d };
+        if d == 0.0 { return }
         self.seek(d, false);
+        self.pos = (self.pos + d).max(0.0);                    // en attendant la vraie position
     }
     /// Le clavier ne compte pas ses répétitions : le temps d'appui donne l'équivalent. `None` : répétition trop rapprochée.
-    fn hold(&mut self) -> Option<f64> {
+    fn hold(&mut self, right: bool) -> Option<f64> {
         let now = Instant::now();
         let since = match self.held {
-            Some((_, last)) if now - last < Duration::from_millis(90) => return None,
-            Some((since, last)) if now - last < Duration::from_millis(250) => since,
+            Some((side, _, last)) if side == right && now - last < Duration::from_millis(90) => return None,
+            Some((side, since, last)) if side == right && now - last < Duration::from_millis(250) => since,
             _ => now,
         };
-        self.held = Some((since, now));
+        self.held = Some((right, since, now));
         Some((now - since).as_secs_f64() * 8.0)
     }
     fn chapter(&mut self, d: i64) {
@@ -968,7 +969,7 @@ impl Session {
             "click" => self.click(),
             _ if !self.menu.is_empty() => self.menu_act(a),
             "left" | "right" => {                              // plus on maintient, plus on avance vite (keyframes pour la 4K)
-                let n = if n > 0.0 { n } else { match self.hold() { Some(n) => n, None => return } };
+                let n = if n > 0.0 { n } else { match self.hold(a == "right") { Some(n) => n, None => return } };
                 let step = if n > 24.0 { 60.0 } else if n > 8.0 { 30.0 } else { 10.0 };
                 self.jump(if a == "left" { -step } else { step })
             }
@@ -1054,7 +1055,8 @@ impl Session {
             self.text(6, wide - x, 570.0, 22.0, &end.format("Fin à %H:%M").to_string(), MUTED, false, 0.0);
             self.rect(x, y - 3.0, w, 6.0, PAPER, 190, 3.0, 0);
             let part = |t: f64| w * (t / dur).clamp(0.0, 1.0);
-            let cache = (self.num("demuxer-cache-time", 0.0) / 10.0).floor() * 10.0;
+            let cache = self.num("demuxer-cache-time", 0.0);
+            let cache = if cache - pos > 20.0 { (cache / 10.0).floor() * 10.0 } else { cache.floor() };
             if cache > pos { self.rect(x, y - 3.0, part(cache), 6.0, PAPER, 150, 3.0, 0) }
             self.rect(x, y - 3.0, part(pos), 6.0, ACCENT, 0, 3.0, 0);
             for c in chapters.iter().filter(|c| c.time > 1.0) { self.rect(x + part(c.time) - 1.0, y - 3.0, 2.0, 6.0, INK, 0, 0.0, 0) }
@@ -1224,6 +1226,10 @@ mod tests {
         for _ in 0..90 { p.act("right", 0.0, "clavier"); std::thread::sleep(Duration::from_millis(33)) }
         std::thread::sleep(Duration::from_millis(1500));
         let held = pos() - before - tap;
+        for _ in 0..120 { p.act("right", 0.0, "clavier"); std::thread::sleep(Duration::from_millis(33)) }
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(p.active(), "maintenir la flèche ne doit pas finir le film");
+        println!("au bout : {} s", pos());
         p.act("stop", 0.0, "clavier");
         assert_eq!(rx.iter().find(|r| r.done).unwrap().error, None);
         println!("touche brève : {tap} s, touche maintenue 3 s : {held} s");
