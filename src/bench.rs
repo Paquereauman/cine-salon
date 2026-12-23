@@ -62,7 +62,8 @@ fn cases() -> Vec<Case> {
     let copy = if cfg!(windows) { "--hwdec=d3d11va-copy" } else { "--hwdec=vaapi-copy" };
     let mut v = vec![case("réglages de départ", vec![]), case("image légère", look(false)), case("image fine", look(true)),
         case("décodage avec copie", list(&[copy])), case("ancien moteur d'affichage", list(&["--vo=gpu"])),
-        case("calé sur l'écran", list(&["--video-sync=display-resample"]))];
+        case("calé sur l'écran", list(&["--video-sync=display-resample"])),
+        Case { name: "mode de secours", way: Way::Plain, extra: vec![], adapt: true }];
     if mpv::flatpak() { v.push(Case { name: "lecteur Flatpak", way: Way::Boxed, extra: vec![], adapt: true }) }
     if cfg!(target_os = "linux") { v.push(Case { name: "écran non adapté", way: Way::Fast, extra: vec![], adapt: false }) }
     v
@@ -95,7 +96,7 @@ fn run(films: &[(&str, String)], adapt: bool, cases: &[Case]) -> (String, String
 }
 
 fn one(file: &str, c: &Case, n: usize, total: usize, adapt: bool, screen: &mut Option<Option<ScreenMode>>) -> Result<(String, i64), String> {
-    let req = Request { title: "Test de lecture".into(), file: file.into(), fullscreen: true, sub_scale: 1.0, ..Default::default() };
+    let req = Request { title: "Test de lecture".into(), file: file.into(), fullscreen: !cfg!(test), sub_scale: 1.0, ..Default::default() };
     let mut args = player::arguments(&req, c.way);
     args.extend(["--start=30%", "--sid=no"].map(String::from));
     args.extend(c.extra.iter().cloned());
@@ -214,12 +215,14 @@ mod tests {
         assert_eq!(parse_cpu(""), None);
     }
 
-    /// `CINE_ESSAI=film.mkv cargo test -- --ignored test_de_lecture`
+    /// `CINE_ESSAI=film.mkv CINE_CAS=secours cargo test -- --ignored test_de_lecture`
     #[test]
     #[ignore]
     fn test_de_lecture() {
-        let count = std::env::var("CINE_CAS").map_or(cases().len(), |n| n.parse().unwrap());
-        let (text, message) = run(&[("essai", std::env::var("CINE_ESSAI").unwrap())], false, &cases()[..count]);
+        let only = std::env::var("CINE_CAS").unwrap_or_default();
+        let list: Vec<Case> = cases().into_iter().filter(|c| c.name.contains(&only)).collect();
+        assert!(!list.is_empty());
+        let (text, message) = run(&[("essai", std::env::var("CINE_ESSAI").unwrap())], false, &list);
         println!("{text}\n{message}");
         save(&text).unwrap();
         assert!(!text.contains("ÉCHEC"));

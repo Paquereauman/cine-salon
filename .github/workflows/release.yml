@@ -60,7 +60,7 @@ jobs:
       - name: Vraies lectures
         run: |
           sudo -iu bat env LIBGL_ALWAYS_SOFTWARE=1 CINE_ESSAIS=/tmp/essais/videos timeout 400 xvfb-run -a -s '-screen 0 1280x720x24' /tmp/essais/tests --ignored --nocapture --test-threads=1 vraies_lectures vrai_decodage
-          sudo -iu bat env LIBGL_ALWAYS_SOFTWARE=1 CINE_ESSAI=/tmp/essais/long.mkv CINE_CAS=2 timeout 120 xvfb-run -a -s '-screen 0 1280x720x24' /tmp/essais/tests --ignored --nocapture test_de_lecture
+          sudo -iu bat env LIBGL_ALWAYS_SOFTWARE=1 CINE_ESSAI=/tmp/essais/long.mkv CINE_CAS=secours timeout 120 xvfb-run -a -s '-screen 0 1280x720x24' /tmp/essais/tests --ignored --nocapture test_de_lecture
       - if: failure()
         run: tail -n 40 /home/bat/.cine-salon/lecteur-*.log
       - name: Dossiers détectés
