@@ -146,13 +146,13 @@ impl Way {
     }
     fn options(self) -> &'static [&'static str] {
         match self {
-            // réglages légers d'abord : une petite puce graphique (Vega 8) doit tenir la 4K HDR ; `finer` embellit ensuite la HD
-            Way::Fast if cfg!(target_os = "linux") => &["--profile=fast", "--dither=no", "--vo=gpu-next,gpu", "--hwdec=vaapi,auto-safe", "--hwdec-codecs=all", "--tone-mapping=hable"],
-            Way::Fast => &["--vo=gpu-next,gpu", "--hwdec=auto", "--hwdec-codecs=all", "--tone-mapping=hable"],
+            // réglages légers d'abord : `arguments()` choisit le rendu HDR selon la puissance de la puce graphique
+            Way::Fast if cfg!(target_os = "linux") => &["--profile=fast", "--vo=gpu-next,gpu", "--hwdec=vaapi,auto-safe", "--hwdec-codecs=all"],
+            Way::Fast => &["--vo=gpu-next,gpu", "--hwdec=auto", "--hwdec-codecs=all"],
             // sans la carte graphique pour décoder, avec l'affichage le plus simple
             Way::Plain if cfg!(windows) => &["--vo=gpu", "--hwdec=no", "--profile=fast"],
             Way::Plain => &["--vo=gpu,x11", "--hwdec=no", "--profile=fast"],
-            Way::Boxed => &["--profile=fast", "--dither=no", "--vo=gpu-next,gpu,x11", "--hwdec=vaapi,auto-safe", "--hwdec-codecs=all", "--tone-mapping=hable"],
+            Way::Boxed => &["--profile=fast", "--vo=gpu-next,gpu,x11", "--hwdec=vaapi,auto-safe", "--hwdec-codecs=all"],
         }
     }
 }
@@ -160,6 +160,19 @@ impl Way {
 const FINER: [(&str, &str, &str); 5] = [("scale", "spline36", "bilinear"), ("dscale", "mitchell", "bilinear"), ("correct-downscaling", "yes", "no"),
     ("sigmoid-upscaling", "yes", "no"), ("deband", "yes", "no")];
 const UNREADABLE: &str = if cfg!(target_os = "linux") { "Ce film ne peut pas être lu : essaie Réglages, Codecs vidéo" } else { "Ce fichier ne peut pas être lu" };
+
+fn is_light_gpu() -> bool {
+    static LIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LIGHT.get_or_init(|| {
+        if !cfg!(target_os = "linux") { return false }
+        std::fs::read_dir("/sys/class/drm").into_iter().flatten().flatten().any(|e| {
+            let dev = e.path().join("device");
+            let v = std::fs::read_to_string(dev.join("vendor")).unwrap_or_default();
+            let d = std::fs::read_to_string(dev.join("device")).unwrap_or_default();
+            v.trim() == "0x1002" && matches!(d.trim(), "0x15d8" | "0x15dd" | "0x15e7" | "0x1636" | "0x1638" | "0x164c")
+        })
+    })
+}
 
 fn has_video_params(v: &Value) -> bool {
     v["w"].as_f64().is_some_and(|w| w > 0.0)
@@ -176,8 +189,13 @@ fn arguments(r: &Request, way: Way) -> Vec<String> {
         "--slang=fr,fre,fra,fr-FR", "--subs-with-matching-audio=forced", "--sub-font-size=44", "--cursor-autohide=1500",
         "--volume-max=150", "--load-scripts=no"].map(String::from).to_vec();
     a.extend(way.options().iter().map(|s| s.to_string()));
-    // cache des shaders libplacebo/gpu-next : ouverture quasi instantanée dès le second lancement
+    // cache des shaders libplacebo/gpu-next + profil HDR adapté au GPU (ultra-léger sur Vega 8, qualité maximale ailleurs)
     if way != Way::Plain {
+        if is_light_gpu() {
+            a.extend(["--dither=no", "--tone-mapping=reinhard"].map(String::from));
+        } else {
+            a.extend(["--dither=fruit", "--tone-mapping=bt.2446a"].map(String::from));
+        }
         a.push(format!("--gpu-shader-cache-dir={}", crate::store::DATA.join("shaders").display()));
     }
     // pour comprendre une vidéo qui refuse de s'ouvrir ; réécrit à chaque lecture
@@ -322,7 +340,7 @@ enum Menu { Main, Subs, Audio, Chapters, Image }
 #[derive(Clone, Copy)]
 enum Knob { SubSize, SubDelay, SubPos, SubStyle, Volume, AudioDelay, Voice, Speed, Aspect, Fill, Light }
 #[derive(Clone)]
-enum Do { Go(Menu), Turn(Knob), Track(&'static str, i64), Chapter(usize), Restart, Quit, Online(Lang), Nothing }
+enum Do { Go(Menu), Turn(Knob), Track(&'static str, i64), Chapter(usize), Fps, Restart, Quit, Online(Lang), Nothing }
 struct Item { label: String, value: Option<String>, on: bool, sep: bool, act: Do }
 #[derive(Clone, Copy)]
 enum Zone { Bar, Act(&'static str), Row(usize) }
@@ -659,7 +677,9 @@ impl Session {
         let sec = |v: f64, d: usize| format!("{:+.d$} s", if v.abs() < 0.001 { 0.0 } else { v }).replace('.', ",");
         match m {
             Menu::Main => ("Menu", vec![item("Sous-titres", Do::Go(Menu::Subs)), item("Audio", Do::Go(Menu::Audio)), item("Chapitres", Do::Go(Menu::Chapters)),
-                item("Image et vitesse", Do::Go(Menu::Image)), item("Reprendre depuis le début", Do::Restart), item("Quitter le film", Do::Quit)]),
+                item("Image et vitesse", Do::Go(Menu::Image)),
+                Item { value: Some(if self.show_fps { "Oui" } else { "Non" }.into()), ..item("Compteur FPS", Do::Fps) },
+                item("Reprendre depuis le début", Do::Restart), item("Quitter le film", Do::Quit)]),
             Menu::Subs => {
                 let (vis, cur) = (self.subs_on(), self.current_sub());
                 let mut v = vec![Item { on: cur.is_none() || !vis, ..item("Aucun", Do::Track("sid", 0)) }];
@@ -733,6 +753,7 @@ impl Session {
             Do::Turn(k) => self.turn(k, 1.0),
             Do::Track(p, id) => self.pick(p, id),
             Do::Chapter(i) => { self.set("chapter", i as i64); self.menu.clear(); self.awake(3.0) }
+            Do::Fps => { self.act("fps", 0.0); self.menu.clear(); self.awake(2.0) }
             Do::Restart => { self.mpv.call(json!(["seek", 0, "absolute"])); self.menu.clear(); self.awake(3.0) }
             Do::Quit => { self.mpv.call(json!(["quit"])); }
             Do::Online(l) => self.online(l),
