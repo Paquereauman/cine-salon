@@ -1,0 +1,106 @@
+//! mpv : lancement du processus et canal JSON.
+//! Deux connexions : l'une ne fait qu'écouter, l'autre envoie une commande et lit sa réponse
+//! (sous Windows, un même canal ne sait pas lire et écrire en même temps).
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+type Conn = std::fs::File;
+#[cfg(unix)]
+type Conn = std::os::unix::net::UnixStream;
+
+fn connect(path: &str) -> std::io::Result<Conn> {
+    #[cfg(windows)]
+    return std::fs::OpenOptions::new().read(true).write(true).open(path);
+    #[cfg(unix)]
+    return Conn::connect(path);
+}
+
+pub fn find() -> Option<PathBuf> {
+    let exe = if cfg!(windows) { "mpv.exe" } else { "mpv" };
+    let mut places: Vec<PathBuf> = vec![];
+    if cfg!(windows) {
+        if let Some(h) = std::env::var_os("USERPROFILE") { places.push(PathBuf::from(h).join("scoop/apps/mpv/current/mpv.exe")) }
+        places.extend(["C:/Program Files/mpv/mpv.exe", "C:/Program Files/MPV Player/mpv.exe"].map(PathBuf::from));
+    }
+    if let Some(p) = std::env::var_os("PATH") { places.extend(std::env::split_paths(&p).map(|d| d.join(exe))) }
+    places.into_iter().find(|p| p.is_file())
+}
+
+pub struct Mpv {
+    pub child: Child,
+    rpc: BufReader<Conn>,
+    id: u64,
+    path: String,
+}
+
+impl Mpv {
+    /// Lance mpv ; `on_event` reçoit chaque événement depuis un fil à part.
+    pub fn start(args: &[String], file: &str, watch: &[&str], on_event: impl Fn(Value) + Send + 'static) -> Result<Mpv, String> {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let exe = find().ok_or("mpv n'est pas installé")?;
+        let name = format!("cine-salon-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
+        let path = if cfg!(windows) { format!(r"\\.\pipe\{name}") } else {
+            let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+            format!("{dir}/{name}")
+        };
+        let mut child = Command::new(exe).arg(format!("--input-ipc-server={path}")).args(args).arg("--").arg(file)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("mpv ne démarre pas : {e}"))?;
+        let limit = Instant::now() + Duration::from_secs(20);
+        let mut open = || loop {
+            match connect(&path) {
+                Ok(c) => return Ok(c),
+                Err(_) if child.try_wait().ok().flatten().is_some() => return Err("Ce fichier ne peut pas être lu".to_string()),
+                Err(e) if Instant::now() > limit => { let _ = child.kill(); return Err(format!("mpv ne répond pas : {e}")) }
+                Err(_) => std::thread::sleep(Duration::from_millis(40)),
+            }
+        };
+        let (mut events, rpc) = (open()?, open()?);
+        let mut asks = String::new();
+        for (i, p) in watch.iter().enumerate() { asks += &format!("{}\n", json!({"command": ["observe_property", i + 1, p]})) }
+        events.write_all(asks.as_bytes()).map_err(|e| e.to_string())?;
+        std::thread::spawn(move || {
+            for line in BufReader::new(events).lines().map_while(Result::ok) {
+                if let Ok(v) = serde_json::from_str::<Value>(&line) { if v.get("event").is_some() { on_event(v) } }
+            }
+            on_event(json!({"event": "gone"}));
+        });
+        let mut m = Mpv { child, rpc: BufReader::new(rpc), id: 0, path };
+        m.call(json!(["disable_event", "all"]));
+        Ok(m)
+    }
+
+    /// Envoie une commande et attend sa réponse. `None` si mpv l'a refusée ou s'est fermé.
+    pub fn call(&mut self, command: Value) -> Option<Value> {
+        self.id += 1;
+        let line = format!("{}\n", json!({"command": command, "request_id": self.id}));
+        self.rpc.get_ref().write_all(line.as_bytes()).ok()?;
+        let mut buf = String::new();
+        loop {
+            buf.clear();
+            if self.rpc.read_line(&mut buf).ok()? == 0 { return None }
+            let Ok(v) = serde_json::from_str::<Value>(&buf) else { continue };
+            if v["request_id"] == self.id && v.get("error").is_some() {
+                return (v["error"] == "success").then(|| v["data"].clone());
+            }
+        }
+    }
+
+    /// Attend la fin du processus, le tue s'il traîne.
+    pub fn finish(mut self) -> Option<i32> {
+        let limit = Instant::now() + Duration::from_secs(5);
+        let code = loop {
+            match self.child.try_wait() {
+                Ok(Some(s)) => break s.code(),
+                Ok(None) if Instant::now() < limit => std::thread::sleep(Duration::from_millis(30)),
+                _ => { let _ = self.child.kill(); let _ = self.child.wait(); break None }
+            }
+        };
+        if cfg!(unix) { let _ = std::fs::remove_file(&self.path); }
+        code
+    }
+}
