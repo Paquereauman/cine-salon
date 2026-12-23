@@ -42,6 +42,7 @@ fn best_ip(list: &[(&str, Ipv4Addr)]) -> Option<Ipv4Addr> {
         let low = name.to_lowercase();
         if VIRTUAL.iter().any(|v| low.contains(v)) || ip.is_loopback() || ip.is_unspecified() { continue }
         let rank = match ip.octets() {
+            [192, 168, 137, 1] | [10, 42, 0, 1] => 3,      // partage de connexion du PC : seulement faute de mieux
             [192, 168, ..] => 0,
             [10, ..] => 1,
             [172, b, ..] if (16..=31).contains(&b) => 2,
@@ -355,5 +356,7 @@ mod tests {
         assert_eq!(best_ip(&[("vEthernet (WSL)", v(192, 168, 1, 1)), ("docker0", v(192, 168, 1, 2)), ("eth0", v(10, 1, 1, 1))]), Some(v(10, 1, 1, 1)));
         assert_eq!(best_ip(&[("lo", v(127, 0, 0, 1)), ("eth0", v(8, 8, 8, 8))]), None);
         assert_eq!(best_ip(&[("eth0", v(172, 32, 0, 1))]), None);
+        assert_eq!(best_ip(&[("Local Area Connection* 2", v(192, 168, 137, 1)), ("Wi-Fi", v(192, 168, 1, 65))]), Some(v(192, 168, 1, 65)));
+        assert_eq!(best_ip(&[("Local Area Connection* 2", v(192, 168, 137, 1))]), Some(v(192, 168, 137, 1)));
     }
 }
