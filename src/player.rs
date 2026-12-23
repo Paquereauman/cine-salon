@@ -147,12 +147,12 @@ impl Way {
     fn options(self) -> &'static [&'static str] {
         match self {
             // réglages légers d'abord : une petite puce graphique (Vega 8) doit tenir la 4K HDR ; `finer` embellit ensuite la HD
-            Way::Fast if cfg!(target_os = "linux") => &["--profile=fast", "--dither=fruit", "--vo=gpu-next,gpu", "--hwdec=auto-safe", "--hwdec-codecs=all", "--tone-mapping=bt.2446a"],
+            Way::Fast if cfg!(target_os = "linux") => &["--profile=fast", "--dither=fruit", "--vo=gpu-next,gpu", "--hwdec=vaapi,auto-safe", "--hwdec-codecs=all", "--tone-mapping=bt.2446a"],
             Way::Fast => &["--vo=gpu-next,gpu", "--hwdec=auto", "--hwdec-codecs=all", "--tone-mapping=bt.2446a"],
             // sans la carte graphique pour décoder, avec l'affichage le plus simple
             Way::Plain if cfg!(windows) => &["--vo=gpu", "--hwdec=no", "--profile=fast"],
             Way::Plain => &["--vo=gpu,x11", "--hwdec=no", "--profile=fast"],
-            Way::Boxed => &["--profile=fast", "--dither=fruit", "--vo=gpu-next,gpu,x11", "--hwdec=auto-safe", "--hwdec-codecs=all", "--tone-mapping=bt.2446a"],
+            Way::Boxed => &["--profile=fast", "--dither=fruit", "--vo=gpu-next,gpu,x11", "--hwdec=vaapi,auto-safe", "--hwdec-codecs=all", "--tone-mapping=bt.2446a"],
         }
     }
 }
@@ -171,7 +171,7 @@ const ONLINE: i64 = 9999;
 fn arguments(r: &Request, way: Way) -> Vec<String> {
     let mut a: Vec<String> = ["--no-config", "--force-window=immediate", "--idle=no", "--keep-open=no", "--osc=no", "--osd-level=0",
         "--osd-bar=no", "--input-default-bindings=no", "--input-vo-keyboard=yes", "--cache=yes",
-        "--demuxer-max-bytes=300MiB", "--demuxer-max-back-bytes=150MiB", "--demuxer-readahead-secs=60", "--cache-pause-wait=1",
+        "--demuxer-max-bytes=300MiB", "--demuxer-max-back-bytes=150MiB", "--demuxer-readahead-secs=60", "--cache-pause-wait=1", "--hr-seek=no",
         "--sub-auto=fuzzy", "--sub-file-paths=Subs:subs:Sous-titres",
         "--slang=fr,fre,fra,fr-FR", "--subs-with-matching-audio=forced", "--sub-font-size=44", "--cursor-autohide=1500",
         "--volume-max=150", "--load-scripts=no"].map(String::from).to_vec();

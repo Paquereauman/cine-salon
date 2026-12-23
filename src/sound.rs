@@ -44,9 +44,9 @@ pub fn start(core: Arc<Core>) {
                 Err(_) => return,
             };
             if core.player().active() { out = None; continue }
-            let ambient = {
+            let (ui, ambient) = {
                 let c = core.cfg.lock().unwrap();
-                Ambient::from_cfg(c.sound_ambient, &c.ambient_style)
+                (c.sound_ui, Ambient::from_cfg(c.sound_ambient, &c.ambient_style))
             };
             let mode = if core.focused.load(Relaxed) { ambient } else { Ambient::Off };
             let active = mode != Ambient::Off;
