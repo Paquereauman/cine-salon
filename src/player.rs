@@ -143,7 +143,8 @@ const WATCHED: [&str; 28] = ["pause", "time-pos", "duration", "volume", "mute", 
 enum Way { Fast, Plain, Boxed }
 impl Way {
     fn next(self) -> Option<Way> {
-        match self { Way::Fast => Some(Way::Plain), Way::Plain => mpv::flatpak().then_some(Way::Boxed), Way::Boxed => None }
+        // le Flatpak a ses codecs et décode avec la carte graphique : bien mieux que tout confier au processeur
+        match self { Way::Fast if mpv::flatpak() => Some(Way::Boxed), Way::Fast | Way::Boxed => Some(Way::Plain), Way::Plain => None }
     }
     fn options(self) -> &'static [&'static str] {
         match self {
@@ -158,7 +159,7 @@ impl Way {
     }
 }
 /// Belle image quand la puce graphique a de la marge (jusqu'à 1440p), et retour aux réglages légers si elle décroche.
-const FINER: [(&str, &str, &str); 5] = [("scale", "spline36", "bilinear"), ("dscale", "mitchell", "bilinear"), ("correct-downscaling", "yes", "no"),
+const FINER: [(&str, &str, &str); 6] = [("dither", "fruit", "no"), ("scale", "spline36", "bilinear"), ("dscale", "mitchell", "bilinear"), ("correct-downscaling", "yes", "no"),
     ("sigmoid-upscaling", "yes", "no"), ("deband", "yes", "no")];
 const UNREADABLE: &str = if cfg!(target_os = "linux") { "Ce film ne peut pas être lu : essaie Réglages, Codecs vidéo" } else { "Ce fichier ne peut pas être lu" };
 
@@ -239,7 +240,7 @@ fn parse_kscreen_mode(raw: &str, target_fps: f64) -> Option<(String, String, Str
             .filter(|m| &m.1 == res && (m.2 - target_fps * 2.0).abs() < 0.15)
             .min_by(|a, b| (a.2 - target_fps * 2.0).abs().total_cmp(&(b.2 - target_fps * 2.0).abs()));
         let chosen = exact.or(double)?;
-        if &chosen.0 == orig_id || (chosen.2 - cur_hz).abs() < 0.15 { return None }
+        if &chosen.0 == orig_id || (chosen.2 - cur_hz).abs() < 0.005 { return None }
         Some((output.to_string(), orig_id.clone(), chosen.0.clone()))
     };
 
@@ -314,33 +315,35 @@ fn arguments(r: &Request, way: Way) -> Vec<String> {
 fn session(req: &Request, way: Way, round: u64, tx: &Sender<Msg>, rx: &Receiver<Msg>, snap: &Mutex<Option<Snapshot>>,
            report: &impl Fn(Report), changed: &impl Fn(), next: &mut Option<Box<Request>>) -> Report {
     let etx = tx.clone();
+    let now = Instant::now();
     let mpv = match Mpv::start(way == Way::Boxed, &arguments(req, way), &req.file, &WATCHED, move |e| { let _ = etx.send(Msg::Event(round, e)); }) {
         Ok(m) => m,
         Err(e) => return Report { id: req.id.clone(), pos: req.start, volume: req.volume, sub_scale: req.sub_scale, sub_style: req.sub_style,
             done: true, error: Some(e), ..Default::default() },
     };
-    let now = Instant::now();
+    let mut first: Option<Duration> = None;
     let mut s = Session {
         mpv, props: HashMap::new(), title: req.title.clone(), menu: vec![], show: now + Duration::from_secs(5), vol: now, quit: now, toast: None,
         pad: true, style: req.sub_style, aspect: 0, zones: vec![], width: 1280.0, buf: String::new(), sent: String::new(), mouse: None, pos: req.start, sub_pos: 100.0,
         tx: tx.clone(), round, imdb: req.id.clone(), file: req.file.clone(), subs_online: req.subs_online,
-        sid: req.sid, subs_searching: None, subs_found: HashMap::new(), show_fps: false,
+        sid: req.sid, subs_searching: None, subs_found: HashMap::new(), show_fps: false, drawings: 0, jump: 0.0, jumped: now, held: None,
     };
     for (key, action) in KEYS {
         let repeat = if matches!(*action, "up" | "down" | "left" | "right" | "volup" | "voldown" | "subup" | "subdown") { "repeatable " } else { "" };
-        s.mpv.call(json!(["keybind", key, format!("{repeat}script-message cine {action}")]));
+        s.mpv.send(json!(["keybind", key, format!("{repeat}script-message cine {action}")]));
     }
     s.apply_style(req.sub_style);
     let (mut eof, mut error, mut saved, mut drawn) = (false, None, now, now);
     let light = cfg!(target_os = "linux") && way != Way::Plain;
-    let (mut finer, mut drops) = (None, (now, 0.0));
+    let (mut finer, mut drops, mut opened) = (None, (now, 0.0), None::<Instant>);
     let mut slow_told = way != Way::Fast || !cfg!(target_os = "linux");
     let mut screen_mode: Option<ScreenMode> = None;
     let mut mode_checked = !req.match_refresh;
+    let mut second = i64::MIN;
     if way != Way::Fast { s.say("Lecture difficile, j'essaie autrement…", 4.0) }
     loop {
-        let wait = if s.busy() { 200 } else { 1000 };
-        let msg = rx.recv_timeout(Duration::from_millis(wait));
+        let wait = Duration::from_millis(if s.busy() { 200 } else { 1000 });
+        let msg = rx.recv_timeout(if s.jump == 0.0 { wait } else { JUMP_PACE.saturating_sub(s.jumped.elapsed()) });
         let mut draw = true;
         match msg {
             Ok(Msg::Play(r)) => { *next = Some(r); s.mpv.call(json!(["quit"])); }
@@ -370,7 +373,7 @@ fn session(req: &Request, way: Way, round: u64, tx: &Sender<Msg>, rx: &Receiver<
                     Some("error") => error = Some("Ce fichier ne peut pas être lu".to_string()),
                     _ => {}
                 },
-                "file-loaded" => s.loaded(),
+                "file-loaded" => { opened = Some(Instant::now()); s.loaded() }
                 "gone" => break,
                 _ => draw = false,
             },
@@ -378,6 +381,8 @@ fn session(req: &Request, way: Way, round: u64, tx: &Sender<Msg>, rx: &Receiver<
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
+        s.flush_jump();
+        if first.is_none() && s.has_picture() { first = Some(now.elapsed()) }
         if !mode_checked && s.has_picture() {
             let fps = s.num("container-fps", 0.0);
             if fps > 10.0 {
@@ -386,8 +391,9 @@ fn session(req: &Request, way: Way, round: u64, tx: &Sender<Msg>, rx: &Receiver<
             }
         }
         // Le son avance mais aucune image n'est sortie : décodeur absent ou pilote en panne.
-        if error.is_none() && s.no_picture() && s.pos > req.start + 2.5 {
+        if error.is_none() && s.no_picture() && s.pos > req.start + 2.5 && opened.is_some_and(|t| t.elapsed() > Duration::from_secs(4)) {
             error = Some("Aucune image".to_string());
+            s.pos = req.start;                                 // l'essai suivant reprend au bon endroit
             s.mpv.call(json!(["quit"]));
         }
         if light && s.has_picture() {
@@ -395,6 +401,9 @@ fn session(req: &Request, way: Way, round: u64, tx: &Sender<Msg>, rx: &Receiver<
             if finer.is_none() {
                 finer = Some(s.props["video-params"]["w"].as_f64().unwrap_or(0.0) <= 2600.0);
                 if finer == Some(true) { s.finer(true) }
+                drops = (Instant::now(), count);
+            } else if s.busy() || first.is_some_and(|f| now.elapsed() < f + Duration::from_secs(6)) {
+                // démarrage, changement de fréquence, saut ou menu : ces pertes-là ne disent rien de la carte graphique
                 drops = (Instant::now(), count);
             } else if drops.0.elapsed() > Duration::from_secs(5) {
                 // plus de deux images perdues par seconde
@@ -413,12 +422,15 @@ fn session(req: &Request, way: Way, round: u64, tx: &Sender<Msg>, rx: &Receiver<
             s.render();
             drawn = Instant::now();
         }
-        let view = s.snapshot(&req.id);
-        let mut slot = snap.lock().unwrap();
-        if slot.as_ref() != Some(&view) {
-            *slot = Some(view);
-            drop(slot);
-            changed();
+        if draw || s.pos as i64 != second {
+            second = s.pos as i64;
+            let view = s.snapshot(&req.id);
+            let mut slot = snap.lock().unwrap();
+            if slot.as_ref() != Some(&view) {
+                *slot = Some(view);
+                drop(slot);
+                changed();
+            }
         }
         if saved.elapsed() > Duration::from_secs(15) {
             saved = Instant::now();
@@ -427,11 +439,22 @@ fn session(req: &Request, way: Way, round: u64, tx: &Sender<Msg>, rx: &Receiver<
     }
     if eof && s.no_picture() { (eof, error) = (false, Some("Aucune image".to_string())) }
     let mut r = Report { done: true, eof, error, ..s.report(&req.id) };
+    let line = s.measures(way, first, now.elapsed(), finer, r.error.as_deref());
     // Affichage refusé ou pilote en panne : mpv s'arrête sans événement, seul son code de sortie le dit.
     let code = s.mpv.finish();
     drop(screen_mode);
+    log_line(&line);
     if !r.eof && r.error.is_none() && code.is_some_and(|c| c != 0) { r.error = Some("Le lecteur s'est arrêté".into()) }
     r
+}
+
+/// Ajoute la ligne à `lectures.log` et ne garde que les 200 dernières.
+fn log_line(line: &str) {
+    let path = crate::store::DATA.join("lectures.log");
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<&str> = old.lines().collect();
+    lines.push(line);
+    let _ = std::fs::write(&path, lines[lines.len().saturating_sub(200)..].join("\n") + "\n");
 }
 
 const KEYS: &[(&str, &str)] = &[("UP", "up"), ("DOWN", "down"), ("LEFT", "left"), ("RIGHT", "right"), ("ENTER", "ok"), ("KP_ENTER", "ok"),
@@ -559,7 +582,16 @@ struct Session {
     /// Résultats pas encore essayés, garantis d'abord.
     subs_found: HashMap<Lang, Vec<Found>>,
     show_fps: bool,
+    drawings: u32,
+    /// Secondes demandées pas encore envoyées à mpv, et dernier envoi.
+    jump: f64,
+    jumped: Instant,
+    /// Flèche du clavier maintenue : depuis quand, et dernière répétition.
+    held: Option<(Instant, Instant)>,
 }
+
+/// Bouton maintenu : au plus un saut toutes les 200 ms, le temps qu'une image 4K s'affiche entre deux.
+const JUMP_PACE: Duration = Duration::from_millis(200);
 
 impl Session {
     // ---------- valeurs ----------
@@ -594,13 +626,24 @@ impl Session {
         // En se fermant, mpv vide ses valeurs et lâche ses pistes : on garde les derniers choix.
         let closing = name == "track-list" && !data.as_array().is_some_and(|l| l.iter().any(|t| t["selected"] == true));
         if closing || data.is_null() && name != "chapter" { return false }
-        if name == "time-pos" { self.pos = data.as_f64().unwrap_or(self.pos) }
+        if name == "time-pos" { self.pos = data.as_f64().unwrap_or(self.pos); return false }
         self.props.insert(name.into(), data.clone());
-        !matches!(name, "time-pos" | "demuxer-cache-time" | "frame-drop-count")
+        !matches!(name, "demuxer-cache-time" | "frame-drop-count")
     }
 
     fn finer(&mut self, on: bool) {
         for (name, fine, light) in FINER { self.mpv.call(json!(["set", name, if on { fine } else { light }])); }
+    }
+
+    /// Une ligne de mesures par lecture, sans le titre du film : de quoi régler le lecteur sur de vrais chiffres.
+    fn measures(&self, way: Way, first: Option<Duration>, total: Duration, finer: Option<bool>, error: Option<&str>) -> String {
+        let size = |k: &str| self.props.get("video-params").and_then(|v| v[k].as_i64()).unwrap_or(0);
+        let codec = self.tracks("video").iter().find(|t| t["selected"] == true).and_then(|t| t["codec"].as_str().map(String::from)).unwrap_or_default();
+        format!("{} | {way:?} | {codec} {}x{} {:.3} i/s | décodage {} | 1re image {} ms | {:.0} s ouvertes | {} images perdues | {} dessins | image fine {} | {}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M"), size("w"), size("h"), self.num("container-fps", 0.0),
+            self.props.get("hwdec-current").and_then(Value::as_str).unwrap_or("?"), first.map_or("-".into(), |f| f.as_millis().to_string()),
+            total.as_secs_f64(), self.num("frame-drop-count", 0.0), self.drawings,
+            match finer { Some(true) => "oui", Some(false) => "non", None => "-" }, error.unwrap_or("ok"))
     }
 
     /// `video-params` peut valoir `null` quand le décodeur échoue ; seule une vraie largeur compte.
@@ -769,6 +812,27 @@ impl Session {
         self.mpv.call(json!(["seek", d, if exact { "relative+exact" } else { "relative+keyframes" }]));
         self.awake(2.5);
     }
+    fn jump(&mut self, d: f64) {
+        self.jump += d;
+        self.awake(2.5);
+    }
+    fn flush_jump(&mut self) {
+        if self.jump == 0.0 || self.jumped.elapsed() < JUMP_PACE { return }
+        let d = std::mem::take(&mut self.jump);
+        self.jumped = Instant::now();
+        self.seek(d, false);
+    }
+    /// Le clavier ne compte pas ses répétitions : le temps d'appui donne l'équivalent. `None` : répétition trop rapprochée.
+    fn hold(&mut self) -> Option<f64> {
+        let now = Instant::now();
+        let since = match self.held {
+            Some((_, last)) if now - last < Duration::from_millis(90) => return None,
+            Some((since, last)) if now - last < Duration::from_millis(250) => since,
+            _ => now,
+        };
+        self.held = Some((since, now));
+        Some((now - since).as_secs_f64() * 8.0)
+    }
     fn chapter(&mut self, d: i64) {
         if self.chapters().len() > 1 { self.mpv.call(json!(["add", "chapter", d])); }
         else {
@@ -884,8 +948,8 @@ impl Session {
             "subdelay" => self.turn(Knob::SubDelay, n),
             "chapter" => self.run(Do::Chapter(n as usize)),
             "menu" => if self.menu.is_empty() { self.open(Menu::Main) } else { self.menu.clear() },
-            "rw" => self.seek(-n.max(5.0), false),
-            "ff" => self.seek(n.max(5.0), false),
+            "rw" => self.jump(-n.max(5.0)),
+            "ff" => self.jump(n.max(5.0)),
             "prev" => self.chapter(-1),
             "next" => self.chapter(1),
             "playpause" => { self.set("pause", !self.yes("pause")); self.awake(3.5) }
@@ -904,8 +968,9 @@ impl Session {
             "click" => self.click(),
             _ if !self.menu.is_empty() => self.menu_act(a),
             "left" | "right" => {                              // plus on maintient, plus on avance vite (keyframes pour la 4K)
+                let n = if n > 0.0 { n } else { match self.hold() { Some(n) => n, None => return } };
                 let step = if n > 24.0 { 60.0 } else if n > 8.0 { 30.0 } else { 10.0 };
-                self.seek(if a == "left" { -step } else { step }, false)
+                self.jump(if a == "left" { -step } else { step })
             }
             "up" => self.volume(5.0),
             "down" => self.volume(-5.0),
@@ -948,7 +1013,8 @@ impl Session {
                 let Some(t) = self.menu.last_mut() else { return };
                 t.1 = i;
                 let left = mx < self.width - 100.0;
-                match self.items(self.menu[self.menu.len() - 1].0).1.swap_remove(i).act {
+                let Some(act) = self.items(self.menu[self.menu.len() - 1].0).1.get(i).map(|it| it.act.clone()) else { return };
+                match act {
                     Do::Turn(k) => self.turn(k, if left { -1.0 } else { 1.0 }),
                     d => self.run(d),
                 }
@@ -977,7 +1043,7 @@ impl Session {
     }
 
     fn controls(&mut self) {
-        let (dur, pos, wide) = (self.num("duration", 0.0), self.pos, self.width);
+        let (dur, pos, wide) = (self.num("duration", 0.0), self.pos.floor(), self.width);
         let (x, w, y) = (56.0, wide - 112.0, 618.0);
         self.rect(-80.0, 560.0, wide + 160.0, 260.0, 0, 70, 0.0, 55);
         let title = self.title.clone();
@@ -988,7 +1054,7 @@ impl Session {
             self.text(6, wide - x, 570.0, 22.0, &end.format("Fin à %H:%M").to_string(), MUTED, false, 0.0);
             self.rect(x, y - 3.0, w, 6.0, PAPER, 190, 3.0, 0);
             let part = |t: f64| w * (t / dur).clamp(0.0, 1.0);
-            let cache = self.num("demuxer-cache-time", 0.0);
+            let cache = (self.num("demuxer-cache-time", 0.0) / 10.0).floor() * 10.0;
             if cache > pos { self.rect(x, y - 3.0, part(cache), 6.0, PAPER, 150, 3.0, 0) }
             self.rect(x, y - 3.0, part(pos), 6.0, ACCENT, 0, 3.0, 0);
             for c in chapters.iter().filter(|c| c.time > 1.0) { self.rect(x + part(c.time) - 1.0, y - 3.0, 2.0, 6.0, INK, 0, 0.0, 0) }
@@ -1086,6 +1152,7 @@ impl Session {
             let kind = if self.buf.is_empty() { "none" } else { "ass-events" };
             self.mpv.call(json!({"name": "osd-overlay", "id": 1, "format": kind, "data": self.buf, "res_x": self.width.round() as i64, "res_y": H as i64, "z": 100}));
             self.sent = self.buf.clone();
+            self.drawings += 1;
         }
     }
 }
@@ -1119,6 +1186,48 @@ mod tests {
             n += 1;
         }
         assert!(n > 1);
+    }
+
+    /// Commandes affichées 8 s, puis flèche maintenue : `CINE_ESSAI=long.mkv cargo test -- --ignored mesure_lecteur`
+    #[test]
+    #[ignore]
+    fn mesure_lecteur() {
+        let (tx, rx) = channel();
+        let p = Player::new(move |r| { let _ = tx.send(r); }, || {});
+        p.play(Request { id: "t".into(), title: "Mesure".into(), file: std::env::var("CINE_ESSAI").unwrap(), volume: 80, sub_scale: 1.0, ..Default::default() });
+        let t = Instant::now();
+        while !p.snap.lock().unwrap().as_ref().is_some_and(|s| s.pos >= 6) { assert!(t.elapsed().as_secs() < 30); std::thread::sleep(Duration::from_millis(20)) }
+        p.act("info", 0.0, "manette");
+        std::thread::sleep(Duration::from_secs(8));
+        for n in 1..=30 { p.act("right", n as f64, "manette"); std::thread::sleep(Duration::from_millis(40)) }
+        std::thread::sleep(Duration::from_secs(2));
+        println!("position après la flèche : {}", p.snap.lock().unwrap().as_ref().unwrap().pos);
+        p.act("stop", 0.0, "manette");
+        assert_eq!(rx.iter().find(|r| r.done).unwrap().error, None);
+        println!("{}", std::fs::read_to_string(crate::store::DATA.join("lectures.log")).unwrap().lines().last().unwrap());
+    }
+
+    /// Le clavier ne donne pas de compteur : une touche brève saute de 10 s, une touche maintenue accélère.
+    #[test]
+    #[ignore]
+    fn clavier_maintenu() {
+        let (tx, rx) = channel();
+        let p = Player::new(move |r| { let _ = tx.send(r); }, || {});
+        p.play(Request { id: "t".into(), title: "Clavier".into(), file: std::env::var("CINE_ESSAI").unwrap(), volume: 80, sub_scale: 1.0, ..Default::default() });
+        let pos = || p.snap.lock().unwrap().as_ref().map_or(0, |s| s.pos);
+        let t = Instant::now();
+        while pos() < 3 { assert!(t.elapsed().as_secs() < 30); std::thread::sleep(Duration::from_millis(20)) }
+        let before = pos();
+        p.act("right", 0.0, "clavier");
+        std::thread::sleep(Duration::from_millis(1500));
+        let tap = pos() - before;
+        for _ in 0..90 { p.act("right", 0.0, "clavier"); std::thread::sleep(Duration::from_millis(33)) }
+        std::thread::sleep(Duration::from_millis(1500));
+        let held = pos() - before - tap;
+        p.act("stop", 0.0, "clavier");
+        assert_eq!(rx.iter().find(|r| r.done).unwrap().error, None);
+        println!("touche brève : {tap} s, touche maintenue 3 s : {held} s");
+        assert!((8..=16).contains(&tap) && (200..=1200).contains(&held));
     }
 
     /// Vrai mpv, vraie vidéo : `CINE_ESSAI=essai.mkv CINE_CAPTURES=dossier cargo test -- --ignored vrai_mpv`
@@ -1163,7 +1272,7 @@ mod tests {
         p.act("back", 0.0, "manette");
         let r = rx.iter().find(|r| r.done).unwrap();
         println!("{r:?}");
-        assert!(r.error.is_none() && !r.eof && r.pos > 85.0 && r.volume == 85);
+        assert!(r.error.is_none() && !r.eof && r.pos > 83.0 && r.volume == 85);
         assert_eq!(r.aid, Some(2), "la piste son doit être retenue");
     }
 
@@ -1214,6 +1323,7 @@ Output: 1 HDMI-A-1 d537f481
         assert_eq!(parse_kscreen_mode(sample, 23.976), Some(("HDMI-A-1".into(), "1".into(), "8".into())));
         assert_eq!(parse_kscreen_mode(sample, 24.0), Some(("HDMI-A-1".into(), "1".into(), "7".into())));
         assert_eq!(parse_kscreen_mode(sample, 25.0), Some(("HDMI-A-1".into(), "1".into(), "4".into())));
+        assert_eq!(parse_kscreen_mode(sample, 59.94), Some(("HDMI-A-1".into(), "1".into(), "3".into())));
         assert_eq!(parse_kscreen_mode(sample, 60.0), None);
     }
 

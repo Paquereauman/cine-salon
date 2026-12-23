@@ -66,11 +66,13 @@ impl Mpv {
             match connect(&path) {
                 Ok(c) => return Ok(c),
                 Err(_) if child.try_wait().ok().flatten().is_some() => return Err("Ce fichier ne peut pas être lu".to_string()),
-                Err(e) if Instant::now() > limit => { let _ = child.kill(); return Err(format!("mpv ne répond pas : {e}")) }
-                Err(_) => std::thread::sleep(Duration::from_millis(40)),
+                Err(e) if Instant::now() > limit => { let _ = child.kill(); let _ = child.wait(); return Err(format!("mpv ne répond pas : {e}")) }
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
             }
         };
-        let (mut events, rpc) = (open()?, open()?);
+        let (events, rpc) = (open()?, open()?);
+        let mut m = Mpv { child, rpc: BufReader::new(rpc), id: 0, path }; // à partir d'ici, une erreur arrête aussi mpv
+        let mut events = events;
         let mut asks = String::new();
         for (i, p) in watch.iter().enumerate() { asks += &format!("{}\n", json!({"command": ["observe_property", i + 1, p]})) }
         events.write_all(asks.as_bytes()).map_err(|e| e.to_string())?;
@@ -80,9 +82,14 @@ impl Mpv {
             }
             on_event(json!({"event": "gone"}));
         });
-        let mut m = Mpv { child, rpc: BufReader::new(rpc), id: 0, path };
         m.call(json!(["disable_event", "all"]));
         Ok(m)
+    }
+
+    /// Envoie une commande sans attendre. Le prochain `call` jette sa réponse : à réserver aux courtes séries.
+    pub fn send(&mut self, command: Value) {
+        self.id += 1;
+        let _ = self.rpc.get_ref().write_all(format!("{}\n", json!({"command": command, "request_id": self.id})).as_bytes());
     }
 
     /// Envoie une commande et attend sa réponse. `None` si mpv l'a refusée ou s'est fermé.
@@ -113,5 +120,12 @@ impl Mpv {
         };
         if cfg!(unix) { let _ = std::fs::remove_file(&self.path); }
         code
+    }
+}
+
+/// Aucun mpv ne doit survivre à la lecture, même après une erreur.
+impl Drop for Mpv {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) { let _ = self.child.kill(); let _ = self.child.wait(); }
     }
 }
