@@ -82,12 +82,32 @@ impl Out {
 }
 
 /// Une note qui s'éteint : phase, pas, volume, extinction par échantillon, attente avant de sonner, montée.
-struct Note { phase: f32, step: f32, gain: f32, fade: f32, wait: u32, rise: f32, pan: f32 }
+struct Note { phase: f32, step: f32, gain: f32, fade: f32, wait: u32, rise: f32, rise_step: f32, pan: f32 }
 
-/// Quatre accords très lents (fa, la mineur, ré mineur, do), en hertz.
-const CHORDS: [[f32; 4]; 4] = [[87.31, 174.61, 220.0, 329.63], [110.0, 164.81, 261.63, 392.0], [73.42, 174.61, 220.0, 349.23], [65.41, 196.0, 246.94, 329.63]];
-const CHORD_SECS: f32 = 16.0;
-const BELLS: [f32; 6] = [523.25, 587.33, 659.25, 783.99, 880.0, 1046.5];
+/// Quatre accords chaleureux (Fmaj9, Am9, Dm9, Cmaj9) très lents, en hertz.
+const CHORDS: [[f32; 4]; 4] = [
+    [87.31, 164.81, 196.00, 220.00],  // Fmaj9
+    [110.00, 164.81, 246.94, 261.63], // Am9
+    [73.42, 164.81, 220.00, 261.63],  // Dm9
+    [65.41, 146.83, 246.94, 329.63],  // Cmaj9
+];
+const CHORD_SECS: f32 = 20.0;
+/// Notes douces façon piano feutré / gouttes de verre, plus graves et apaisantes.
+const BELLS: [f32; 6] = [261.63, 293.66, 329.63, 392.00, 440.00, 523.25];
+
+/// Générateur de bruit rose stéréo doux (filtre de Paul Kellet), pour un souffle ASMR velouté.
+struct PinkNoise { b0: f32, b1: f32, b2: f32, lp: f32 }
+impl PinkNoise {
+    fn new() -> Self { Self { b0: 0.0, b1: 0.0, b2: 0.0, lp: 0.0 } }
+    fn next(&mut self, white: f32, alpha: f32) -> f32 {
+        self.b0 = 0.99765 * self.b0 + white * 0.0990460;
+        self.b1 = 0.96300 * self.b1 + white * 0.2965164;
+        self.b2 = 0.57000 * self.b2 + white * 1.0526913;
+        let pink = (self.b0 + self.b1 + self.b2 + white * 0.1848) * 0.045;
+        self.lp += (pink - self.lp) * alpha;
+        self.lp
+    }
+}
 
 struct Mixer {
     rate: f32,
@@ -100,84 +120,157 @@ struct Mixer {
     seed: u32,
     notes: Vec<Note>,
     last: Option<Instant>,
-    echo: Vec<(f32, f32)>,
-    head: usize,
+    /// Double ligne de réverbération chaude et enveloppante
+    echo_a: Vec<(f32, f32)>,
+    head_a: usize,
+    echo_b: Vec<(f32, f32)>,
+    head_b: usize,
+    reverb_lp: (f32, f32),
+    pad_lp: (f32, f32),
+    rain_l: PinkNoise,
+    rain_r: PinkNoise,
 }
 
 impl Mixer {
     fn new(rate: f32) -> Mixer {
-        Mixer { rate, music: false, level: 0.0, at: 0.0, voices: [[0.0; 8]; 2], bell: (rate * 6.0) as u32, seed: 7, notes: Vec::with_capacity(32), last: None,
-            echo: vec![(0.0, 0.0); (rate * 0.42) as usize + 1], head: 0 }
+        Mixer {
+            rate,
+            music: false,
+            level: 0.0,
+            at: 0.0,
+            voices: [[0.0; 8]; 2],
+            bell: (rate * 5.0) as u32,
+            seed: 7,
+            notes: Vec::with_capacity(32),
+            last: None,
+            echo_a: vec![(0.0, 0.0); (rate * 0.47) as usize + 1],
+            head_a: 0,
+            echo_b: vec![(0.0, 0.0); (rate * 0.79) as usize + 1],
+            head_b: 0,
+            reverb_lp: (0.0, 0.0),
+            pad_lp: (0.0, 0.0),
+            rain_l: PinkNoise::new(),
+            rain_r: PinkNoise::new(),
+        }
     }
     fn rnd(&mut self) -> f32 {
         self.seed = self.seed.wrapping_mul(1664525).wrapping_add(1013904223);
         (self.seed >> 16) as f32 / 65535.0
     }
-    fn note(&mut self, hz: f32, gain: f32, secs: f32, wait: f32, pan: f32) {
+    fn white(&mut self) -> f32 {
+        self.rnd() * 2.0 - 1.0
+    }
+    fn note(&mut self, hz: f32, gain: f32, secs: f32, wait: f32, pan: f32, attack: f32) {
         if self.notes.len() >= 24 { self.notes.remove(0); }
-        self.notes.push(Note { phase: 0.0, step: hz / self.rate, gain, fade: (-5.0 / (secs * self.rate)).exp(), wait: (wait * self.rate) as u32, rise: 0.0, pan });
+        let rise_step = 1.0 / (attack.max(0.002) * self.rate);
+        self.notes.push(Note {
+            phase: 0.0,
+            step: hz / self.rate,
+            gain,
+            fade: (-5.0 / (secs * self.rate)).exp(),
+            wait: (wait * self.rate) as u32,
+            rise: 0.0,
+            rise_step,
+            pan,
+        });
     }
     fn hit(&mut self, f: Fx) {
-        // touche maintenue : les pas se font plus discrets
+        // touche maintenue : les pas se font plus discrets et feutrés
         let fast = self.last.replace(Instant::now()).is_some_and(|t| t.elapsed().as_millis() < 140);
         match f {
             Fx::Move => {
-                let hz = 640.0 + self.rnd() * 40.0;
-                let g = if fast { 0.045 } else { 0.09 };
-                self.note(hz, g, 0.07, 0.0, 0.5);
-                self.note(hz * 2.0, g * 0.3, 0.035, 0.0, 0.5);
+                let hz = 320.0 + self.rnd() * 28.0;
+                let g = if fast { 0.042 } else { 0.085 };
+                self.note(hz, g, 0.095, 0.0, 0.5, 0.006);
+                self.note(hz * 1.5, g * 0.22, 0.055, 0.0, 0.5, 0.008);
             }
-            Fx::Ok => { self.note(523.25, 0.10, 0.16, 0.0, 0.45); self.note(783.99, 0.10, 0.28, 0.06, 0.55) }
-            Fx::Back => { self.note(523.25, 0.09, 0.14, 0.0, 0.55); self.note(392.0, 0.09, 0.22, 0.06, 0.45) }
+            Fx::Ok => {
+                self.note(392.00, 0.095, 0.24, 0.0, 0.44, 0.010);
+                self.note(523.25, 0.090, 0.38, 0.065, 0.56, 0.016);
+            }
+            Fx::Back => {
+                self.note(440.00, 0.085, 0.20, 0.0, 0.56, 0.010);
+                self.note(329.63, 0.082, 0.30, 0.060, 0.44, 0.016);
+            }
         }
     }
     fn next(&mut self) -> (f32, f32) {
-        // montée en 3 s, descente en une demi-seconde
-        let secs = if self.music { 3.0 } else { -0.5 };
+        // montée veloutée en 4 s, descente douce en 0.8 s
+        let secs = if self.music { 4.0 } else { -0.8 };
         self.level = (self.level + 1.0 / (secs * self.rate)).clamp(0.0, 1.0);
         let (mut l, mut r) = (0.0, 0.0);
         if self.level > 0.0 {
             self.at = (self.at + 1.0 / self.rate) % (CHORD_SECS * CHORDS.len() as f32);
             let (n, t) = ((self.at / CHORD_SECS) as usize % CHORDS.len(), self.at % CHORD_SECS / CHORD_SECS);
+            let breath = 0.84 + 0.16 * (self.at * TAU / 11.0).sin();
+            let drift = 1.0 + 0.0007 * (self.at * TAU / 9.3).sin();
             // chaque accord monte et descend en se fondant dans le suivant
             for (k, vol) in [(n, (t * TAU / 4.0).cos()), ((n + 1) % CHORDS.len(), (t * TAU / 4.0).sin())] {
-                // un accord garde le même jeu d'oscillateurs du début à la fin
+                let vol = vol * breath;
                 for (i, hz) in CHORDS[k].iter().enumerate() {
                     for side in 0..2 {
                         let p = &mut self.voices[k % 2][i * 2 + side];
-                        *p = (*p + hz * (1.0 + 0.0016 * (side as f32 - 0.5)) / self.rate).fract();
+                        *p = (*p + hz * drift * (1.0 + 0.0012 * (side as f32 - 0.5)) / self.rate).fract();
                         let s = (*p * TAU).sin();
-                        let s = (s + 0.25 * s * s * s) * vol * [0.050, 0.030, 0.024, 0.013][i];
-                        if side == 0 { l += s; r += s * 0.45 } else { r += s; l += s * 0.45 }
+                        let s = (s + 0.12 * s * s * s) * vol * [0.056, 0.034, 0.025, 0.016][i];
+                        if side == 0 { l += s; r += s * 0.52 } else { r += s; l += s * 0.52 }
                     }
                 }
             }
+            // filtrage passe-bas doux sur la nappe pour un grain analogique soyeux
+            let pad_alpha = (TAU * 900.0 / self.rate).min(0.45);
+            self.pad_lp.0 += (l - self.pad_lp.0) * pad_alpha;
+            self.pad_lp.1 += (r - self.pad_lp.1) * pad_alpha;
+            (l, r) = (self.pad_lp.0, self.pad_lp.1);
+
+            // souffle ASMR stéréo (pluie/brise lointaine très douce qui respire lentement)
+            let rain_cutoff = 360.0 + 340.0 * (0.5 + 0.5 * (self.at * TAU / 26.0).sin());
+            let rain_alpha = (TAU * rain_cutoff / self.rate).min(0.35);
+            let wl = self.white();
+            let wr = self.white();
+            let rl = self.rain_l.next(wl, rain_alpha);
+            let rr = self.rain_r.next(wr, rain_alpha);
+            let rain_gain = 0.028 * (0.85 + 0.15 * (self.at * TAU / 17.0).sin());
+            l += rl * rain_gain;
+            r += rr * rain_gain;
+
             (l, r) = (l * self.level, r * self.level);
+
+            // gouttes / piano feutré clairsemées
             self.bell = self.bell.saturating_sub(1);
             if self.bell == 0 {
-                let (hz, pan, wait) = (BELLS[(self.rnd() * 5.99) as usize], 0.2 + self.rnd() * 0.6, 5.0 + self.rnd() * 7.0);
-                let g = 0.022 * self.level;
-                self.note(hz, g, 3.2, 0.0, pan);
-                self.note(hz * 2.003, g * 0.25, 1.6, 0.0, 1.0 - pan);
+                let (hz, pan, wait) = (BELLS[(self.rnd() * 5.99) as usize], 0.22 + self.rnd() * 0.56, 6.0 + self.rnd() * 8.0);
+                let g = 0.032 * self.level;
+                self.note(hz, g, 4.8, 0.0, pan, 0.065);
+                self.note(hz * 2.0015, g * 0.14, 2.2, 0.0, 1.0 - pan, 0.080);
                 self.bell = (wait * self.rate) as u32;
             }
         }
-        let rise = 1.0 / (0.004 * self.rate);
         for n in &mut self.notes {
             if n.wait > 0 { n.wait -= 1; continue }
             n.phase = (n.phase + n.step).fract();
-            n.rise = (n.rise + rise).min(1.0);
+            n.rise = (n.rise + n.rise_step).min(1.0);
             let s = (n.phase * TAU).sin() * n.gain * n.rise;
             n.gain *= n.fade;
             l += s * (1.0 - n.pan) * 1.4;
             r += s * n.pan * 1.4;
         }
         self.notes.retain(|n| n.gain > 0.00005);
-        // écho croisé léger, pour donner de l'espace
-        let (el, er) = self.echo[self.head];
-        self.echo[self.head] = (l * 0.22 + er * 0.35, r * 0.22 + el * 0.35);
-        self.head = (self.head + 1) % self.echo.len();
-        ((l + el).clamp(-1.0, 1.0), (r + er).clamp(-1.0, 1.0))
+
+        // réverbération croisée à deux lignes, amortie par un passe-bas chaud
+        let (al, ar) = self.echo_a[self.head_a];
+        let (bl, br) = self.echo_b[self.head_b];
+        let wet_l = al * 0.55 + bl * 0.45;
+        let wet_r = ar * 0.55 + br * 0.45;
+        let rev_alpha = (TAU * 1800.0 / self.rate).min(0.6);
+        self.reverb_lp.0 += (wet_l - self.reverb_lp.0) * rev_alpha;
+        self.reverb_lp.1 += (wet_r - self.reverb_lp.1) * rev_alpha;
+        let (rl, rr) = self.reverb_lp;
+        self.echo_a[self.head_a] = (l * 0.24 + rr * 0.34, r * 0.24 + rl * 0.34);
+        self.echo_b[self.head_b] = (l * 0.16 + ar * 0.26, r * 0.16 + al * 0.26);
+        self.head_a = (self.head_a + 1) % self.echo_a.len();
+        self.head_b = (self.head_b + 1) % self.echo_b.len();
+        ((l + rl).clamp(-1.0, 1.0), (r + rr).clamp(-1.0, 1.0))
     }
 }
 
