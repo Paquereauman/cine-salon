@@ -84,15 +84,15 @@ impl Out {
 /// Une note qui s'éteint : phase, pas, volume, extinction par échantillon, attente avant de sonner, montée.
 struct Note { phase: f32, step: f32, gain: f32, fade: f32, wait: u32, rise: f32, rise_step: f32, pan: f32 }
 
-/// Quatre accords chaleureux (Fmaj9, Am9, Dm9, Cmaj9) très lents, en hertz.
+/// Quatre accords majeurs lumineux et ouverts (Cmaj7, Fmaj7, Gsus2, Cadd9), sans aucune dissonance.
 const CHORDS: [[f32; 4]; 4] = [
-    [87.31, 164.81, 196.00, 220.00],  // Fmaj9
-    [110.00, 164.81, 246.94, 261.63], // Am9
-    [73.42, 164.81, 220.00, 261.63],  // Dm9
-    [65.41, 146.83, 246.94, 329.63],  // Cmaj9
+    [130.81, 196.00, 246.94, 329.63], // Cmaj7 (C3, G3, B3, E4)
+    [174.61, 220.00, 261.63, 329.63], // Fmaj7 (F3, A3, C4, E4)
+    [196.00, 220.00, 293.66, 392.00], // Gsus2 (G3, A3, D4, G4)
+    [130.81, 196.00, 293.66, 329.63], // Cadd9 (C3, G3, D4, E4)
 ];
-const CHORD_SECS: f32 = 20.0;
-/// Notes douces façon piano feutré / gouttes de verre, plus graves et apaisantes.
+const CHORD_SECS: f32 = 16.0;
+/// Notes pentatoniques majeures douces (façon kalimba / piano feutré apaisant).
 const BELLS: [f32; 6] = [261.63, 293.66, 329.63, 392.00, 440.00, 523.25];
 
 /// Générateur de bruit rose stéréo doux (filtre de Paul Kellet), pour un souffle ASMR velouté.
@@ -202,47 +202,44 @@ impl Mixer {
         if self.level > 0.0 {
             self.at = (self.at + 1.0 / self.rate) % (CHORD_SECS * CHORDS.len() as f32);
             let (n, t) = ((self.at / CHORD_SECS) as usize % CHORDS.len(), self.at % CHORD_SECS / CHORD_SECS);
-            let breath = 0.84 + 0.16 * (self.at * TAU / 11.0).sin();
-            let drift = 1.0 + 0.0007 * (self.at * TAU / 9.3).sin();
+            let breath = 0.93 + 0.07 * (self.at * TAU / 12.0).sin();
             // chaque accord monte et descend en se fondant dans le suivant
             for (k, vol) in [(n, (t * TAU / 4.0).cos()), ((n + 1) % CHORDS.len(), (t * TAU / 4.0).sin())] {
                 let vol = vol * breath;
                 for (i, hz) in CHORDS[k].iter().enumerate() {
                     for side in 0..2 {
                         let p = &mut self.voices[k % 2][i * 2 + side];
-                        *p = (*p + hz * drift * (1.0 + 0.0012 * (side as f32 - 0.5)) / self.rate).fract();
+                        *p = (*p + hz * (1.0 + 0.0005 * (side as f32 - 0.5)) / self.rate).fract();
                         let s = (*p * TAU).sin();
-                        let s = (s + 0.12 * s * s * s) * vol * [0.056, 0.034, 0.025, 0.016][i];
-                        if side == 0 { l += s; r += s * 0.52 } else { r += s; l += s * 0.52 }
+                        let s = (s + 0.04 * s * s * s) * vol * [0.038, 0.030, 0.024, 0.018][i];
+                        if side == 0 { l += s; r += s * 0.60 } else { r += s; l += s * 0.60 }
                     }
                 }
             }
-            // filtrage passe-bas doux sur la nappe pour un grain analogique soyeux
-            let pad_alpha = (TAU * 900.0 / self.rate).min(0.45);
+            // filtrage passe-bas clair et soyeux (chaleur sans lourdeur)
+            let pad_alpha = (TAU * 1200.0 / self.rate).min(0.45);
             self.pad_lp.0 += (l - self.pad_lp.0) * pad_alpha;
             self.pad_lp.1 += (r - self.pad_lp.1) * pad_alpha;
             (l, r) = (self.pad_lp.0, self.pad_lp.1);
 
-            // souffle ASMR stéréo (pluie/brise lointaine très douce qui respire lentement)
-            let rain_cutoff = 360.0 + 340.0 * (0.5 + 0.5 * (self.at * TAU / 26.0).sin());
-            let rain_alpha = (TAU * rain_cutoff / self.rate).min(0.35);
+            // léger souffle doux et régulier (comme une pièce calme et chaleureuse)
+            let rain_alpha = (TAU * 480.0 / self.rate).min(0.30);
             let wl = self.white();
             let wr = self.white();
             let rl = self.rain_l.next(wl, rain_alpha);
             let rr = self.rain_r.next(wr, rain_alpha);
-            let rain_gain = 0.028 * (0.85 + 0.15 * (self.at * TAU / 17.0).sin());
-            l += rl * rain_gain;
-            r += rr * rain_gain;
+            l += rl * 0.014;
+            r += rr * 0.014;
 
             (l, r) = (l * self.level, r * self.level);
 
-            // gouttes / piano feutré clairsemées
+            // gouttes / kalimba clairsemées et lumineuses
             self.bell = self.bell.saturating_sub(1);
             if self.bell == 0 {
-                let (hz, pan, wait) = (BELLS[(self.rnd() * 5.99) as usize], 0.22 + self.rnd() * 0.56, 6.0 + self.rnd() * 8.0);
-                let g = 0.032 * self.level;
-                self.note(hz, g, 4.8, 0.0, pan, 0.065);
-                self.note(hz * 2.0015, g * 0.14, 2.2, 0.0, 1.0 - pan, 0.080);
+                let (hz, pan, wait) = (BELLS[(self.rnd() * 5.99) as usize], 0.28 + self.rnd() * 0.44, 4.5 + self.rnd() * 5.5);
+                let g = 0.034 * self.level;
+                self.note(hz, g, 4.6, 0.0, pan, 0.045);
+                self.note(hz * 2.0, g * 0.10, 2.0, 0.0, 1.0 - pan, 0.060);
                 self.bell = (wait * self.rate) as u32;
             }
         }
