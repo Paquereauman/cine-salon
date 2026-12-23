@@ -787,8 +787,8 @@ impl Session {
             "fullscreen" => self.set("fullscreen", !self.yes("fullscreen")),
             "fps" => {
                 self.show_fps = !self.show_fps;
-                self.set("osd-msg1", if self.show_fps { "${estimated-display-fps} fps · ${video-params/w}x${video-params/h} · ${hwdec-current} · ${frame-drop-count} drops" } else { "" });
-                self.set("osd-level", if self.show_fps { 1 } else { 0 });
+                self.set("osd-status-msg", if self.show_fps { "${estimated-display-fps} fps · ${video-params/w}x${video-params/h} · ${hwdec-current} · ${frame-drop-count} drops" } else { "" });
+                self.set("osd-level", if self.show_fps { 3 } else { 0 });
                 self.say(if self.show_fps { "Compteur FPS affiché (touche D)" } else { "Compteur FPS masqué" }, 1.6);
             }
             "stop" => { self.mpv.call(json!(["quit"])); }
