@@ -1,6 +1,6 @@
 //! Lecteur : pilote mpv et dessine ses menus. Manette, téléphone, clavier et souris
 //! passent tous par les mêmes actions (« up », « ok », « subs », « volup »…).
-use crate::mpv::Mpv;
+use crate::mpv::{self, Mpv};
 use crate::subs::{self, Sub};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -85,7 +85,8 @@ impl Player {
         let me = Player { tx: tx.clone(), snap: snap.clone() };
         std::thread::spawn(move || {
             let mut next: Option<Box<Request>> = None;
-            for round in 1u64.. {
+            let mut round = 0;
+            loop {
                 let req = match next.take() {
                     Some(r) => r,
                     None => loop {
@@ -94,7 +95,16 @@ impl Player {
                 };
                 *snap.lock().unwrap() = Some(Snapshot { id: req.id.clone(), title: req.title.clone(), volume: req.volume, ..Default::default() });
                 changed();
-                let r = session(&req, round, &tx, &rx, &snap, &report, &changed, &mut next);
+                let mut req = req;
+                let mut way = Way::Fast;
+                let r = loop {
+                    round += 1;
+                    let mut r = session(&req, way, round, &tx, &rx, &snap, &report, &changed, &mut next);
+                    if r.error.is_none() || next.is_some() || !Path::new(&req.file).exists() { break r }
+                    let Some(w) = way.next() else { r.error = Some(UNREADABLE.into()); break r };
+                    way = w;
+                    req.start = r.pos;
+                };
                 *snap.lock().unwrap() = None;
                 changed();
                 report(r);
@@ -108,16 +118,43 @@ impl Player {
     pub fn active(&self) -> bool { self.snap.lock().unwrap().is_some() }
 }
 
-const WATCHED: [&str; 24] = ["pause", "time-pos", "duration", "volume", "mute", "sub-scale", "sub-delay", "sub-pos", "sub-visibility",
+const WATCHED: [&str; 27] = ["pause", "time-pos", "duration", "volume", "mute", "sub-scale", "sub-delay", "sub-pos", "sub-visibility",
     "sid", "aid", "track-list", "chapter", "chapter-list", "speed", "audio-delay", "af", "panscan", "brightness", "osd-dimensions",
-    "mouse-pos", "demuxer-cache-time", "paused-for-cache", "fullscreen"];
+    "mouse-pos", "demuxer-cache-time", "paused-for-cache", "fullscreen", "video-params", "hwdec-current", "frame-drop-count"];
 
-fn arguments(r: &Request, cached_sub: Option<&Path>) -> Vec<String> {
+/// Façons de lire, de la plus rapide à la plus tolérante.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Way { Fast, Plain, Boxed }
+impl Way {
+    fn next(self) -> Option<Way> {
+        match self { Way::Fast => Some(Way::Plain), Way::Plain => mpv::flatpak().then_some(Way::Boxed), Way::Boxed => None }
+    }
+    fn options(self) -> &'static [&'static str] {
+        match self {
+            // réglages légers d'abord : une petite puce graphique (Vega 8) doit tenir la 4K HDR ; `finer` embellit ensuite la HD
+            Way::Fast if cfg!(target_os = "linux") => &["--profile=fast", "--dither=fruit", "--vo=gpu-next,gpu", "--hwdec=auto-safe"],
+            Way::Fast => &["--vo=gpu-next,gpu", "--hwdec=auto"],
+            // sans la carte graphique pour décoder, avec l'affichage le plus simple
+            Way::Plain if cfg!(windows) => &["--vo=gpu", "--hwdec=no", "--profile=fast"],
+            Way::Plain => &["--vo=gpu,x11", "--hwdec=no", "--profile=fast"],
+            Way::Boxed => &["--profile=fast", "--dither=fruit", "--vo=gpu-next,gpu", "--hwdec=auto-safe"],
+        }
+    }
+}
+/// Belle image quand la puce graphique a de la marge (jusqu'à 1440p), et retour aux réglages légers si elle décroche.
+const FINER: [(&str, &str, &str); 5] = [("scale", "spline36", "bilinear"), ("dscale", "mitchell", "bilinear"), ("correct-downscaling", "yes", "no"),
+    ("sigmoid-upscaling", "yes", "no"), ("deband", "yes", "no")];
+const UNREADABLE: &str = if cfg!(target_os = "linux") { "Ce film ne peut pas être lu : essaie Réglages, Codecs vidéo" } else { "Ce fichier ne peut pas être lu" };
+
+fn arguments(r: &Request, way: Way, cached_sub: Option<&Path>) -> Vec<String> {
     let mut a: Vec<String> = ["--no-config", "--force-window=immediate", "--idle=no", "--keep-open=no", "--osc=no", "--osd-level=0",
-        "--osd-bar=no", "--input-default-bindings=no", "--input-vo-keyboard=yes", "--vo=gpu-next,gpu", "--hwdec=auto", "--cache=yes",
+        "--osd-bar=no", "--input-default-bindings=no", "--input-vo-keyboard=yes", "--cache=yes",
         "--demuxer-max-bytes=300MiB", "--demuxer-readahead-secs=60", "--sub-auto=fuzzy", "--sub-file-paths=Subs:subs:Sous-titres",
         "--slang=fr,fre,fra,fr-FR", "--subs-with-matching-audio=forced", "--sub-font-size=44", "--cursor-autohide=1500",
         "--volume-max=150", "--load-scripts=no"].map(String::from).to_vec();
+    a.extend(way.options().iter().map(|s| s.to_string()));
+    // pour comprendre une vidéo qui refuse de s'ouvrir ; réécrit à chaque lecture
+    a.push(format!("--log-file={}", crate::store::DATA.join(format!("lecteur-{way:?}.log").to_lowercase()).display()));
     a.push(if r.fullscreen { "--fs" } else { "--no-fs" }.into());
     if cfg!(test) || (cfg!(debug_assertions) && std::env::var_os("CINE_SCRIPT").is_some()) { a.extend(["--focus-on=never", "--geometry=+-4000+100", "--ao=null"].map(String::from)) }
     a.push(format!("--volume={}", r.volume));
@@ -133,11 +170,11 @@ fn arguments(r: &Request, cached_sub: Option<&Path>) -> Vec<String> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn session(req: &Request, round: u64, tx: &Sender<Msg>, rx: &Receiver<Msg>, snap: &Mutex<Option<Snapshot>>,
+fn session(req: &Request, way: Way, round: u64, tx: &Sender<Msg>, rx: &Receiver<Msg>, snap: &Mutex<Option<Snapshot>>,
            report: &impl Fn(Report), changed: &impl Fn(), next: &mut Option<Box<Request>>) -> Report {
     let etx = tx.clone();
     let cached = subs::cached(&req.id);
-    let mpv = match Mpv::start(&arguments(req, cached.as_deref()), &req.file, &WATCHED, move |e| { let _ = etx.send(Msg::Event(round, e)); }) {
+    let mpv = match Mpv::start(way == Way::Boxed, &arguments(req, way, cached.as_deref()), &req.file, &WATCHED, move |e| { let _ = etx.send(Msg::Event(round, e)); }) {
         Ok(m) => m,
         Err(e) => return Report { id: req.id.clone(), pos: req.start, volume: req.volume, sub_scale: req.sub_scale, sub_style: req.sub_style,
             done: true, error: Some(e), ..Default::default() },
@@ -155,6 +192,10 @@ fn session(req: &Request, round: u64, tx: &Sender<Msg>, rx: &Receiver<Msg>, snap
     }
     s.apply_style(req.sub_style);
     let (mut eof, mut error, mut saved, mut drawn) = (false, None, now, now);
+    let light = cfg!(target_os = "linux") && way != Way::Plain;
+    let (mut finer, mut drops) = (None, (now, 0.0));
+    let mut slow_told = way != Way::Fast || !cfg!(target_os = "linux");
+    if way != Way::Fast { s.say("Lecture difficile, j'essaie autrement…", 4.0) }
     loop {
         let wait = if s.busy() { 200 } else { 1000 };
         let msg = rx.recv_timeout(Duration::from_millis(wait));
@@ -209,6 +250,30 @@ fn session(req: &Request, round: u64, tx: &Sender<Msg>, rx: &Receiver<Msg>, snap
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
+        // Le son avance mais aucune image n'est sortie : décodeur absent ou pilote en panne.
+        if error.is_none() && s.no_picture() && s.pos > req.start + 4.0 {
+            error = Some("Aucune image".to_string());
+            s.mpv.call(json!(["quit"]));
+        }
+        if light && s.props.contains_key("video-params") {
+            let count = s.num("frame-drop-count", 0.0);
+            if finer.is_none() {
+                finer = Some(s.props["video-params"]["w"].as_f64().unwrap_or(0.0) <= 2600.0);
+                if finer == Some(true) { s.finer(true) }
+                drops = (Instant::now(), count);
+            } else if drops.0.elapsed() > Duration::from_secs(5) {
+                // plus de deux images perdues par seconde
+                if finer == Some(true) && count - drops.1 > 10.0 { finer = Some(false); s.finer(false) }
+                drops = (Instant::now(), count);
+            }
+        }
+        if !slow_told && s.pos > req.start + 3.0 && s.props.contains_key("video-params") {
+            slow_told = true;
+            let heavy = s.props["video-params"]["w"].as_f64().unwrap_or(0.0) > 2500.0;
+            if heavy && s.props.get("hwdec-current").is_none_or(|h| h == "no") {
+                s.say("La carte graphique n'aide pas : si l'image saccade, va dans Réglages, Codecs vidéo", 7.0);
+            }
+        }
         if draw || drawn.elapsed() > Duration::from_millis(250) {
             s.render();
             drawn = Instant::now();
@@ -225,6 +290,7 @@ fn session(req: &Request, round: u64, tx: &Sender<Msg>, rx: &Receiver<Msg>, snap
             report(s.report(&req.id));
         }
     }
+    if eof && s.no_picture() { (eof, error) = (false, Some("Aucune image".to_string())) }
     let r = Report { done: true, eof, error, ..s.report(&req.id) };
     s.mpv.finish();
     r
@@ -383,7 +449,16 @@ impl Session {
         if closing || data.is_null() && name != "chapter" { return false }
         if name == "time-pos" { self.pos = data.as_f64().unwrap_or(self.pos) }
         self.props.insert(name.into(), data.clone());
-        !matches!(name, "time-pos" | "demuxer-cache-time")
+        !matches!(name, "time-pos" | "demuxer-cache-time" | "frame-drop-count")
+    }
+
+    fn finer(&mut self, on: bool) {
+        for (name, fine, light) in FINER { self.mpv.call(json!(["set", name, if on { fine } else { light }])); }
+    }
+
+    /// `video-params` n'arrive qu'avec la première image décodée.
+    fn no_picture(&self) -> bool {
+        !self.props.contains_key("video-params") && self.tracks("video").iter().any(|t| t["albumart"] != true && t["image"] != true)
     }
 
     fn snapshot(&self, id: &str) -> Snapshot {
@@ -801,6 +876,33 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn play(file: &Path) -> Report {
+        let (tx, rx) = channel();
+        let p = Player::new(move |r| { let _ = tx.send(r); }, || {});
+        p.play(Request { id: "t".into(), title: "Essai".into(), file: file.to_string_lossy().into(), volume: 80, sub_scale: 1.0, ..Default::default() });
+        let limit = Instant::now() + Duration::from_secs(90);
+        loop {
+            let r = rx.recv_timeout(limit.saturating_duration_since(Instant::now())).expect("la lecture ne finit pas");
+            if r.done { return r }
+        }
+    }
+
+    /// Vrai mpv sur les vidéos de `essais.sh` : `CINE_ESSAIS=dossier cargo test -- --ignored vraies_lectures`
+    #[test]
+    #[ignore]
+    fn vraies_lectures() {
+        let dir = std::path::PathBuf::from(std::env::var("CINE_ESSAIS").unwrap());
+        let mut n = 0;
+        for f in std::fs::read_dir(&dir).unwrap().flatten().map(|f| f.path()) {
+            let bad = f.extension().is_some_and(|e| e == "avi_");
+            let r = play(&f);
+            println!("{} : fin {}, erreur {:?}, {:.1} s", f.display(), r.eof, r.error, r.pos);
+            if bad { assert_eq!(r.error.as_deref(), Some(UNREADABLE)) } else { assert!(r.eof && r.error.is_none(), "{}", f.display()) }
+            n += 1;
+        }
+        assert!(n > 1);
+    }
 
     /// Vrai mpv, vraie vidéo : `CINE_ESSAI=essai.mkv CINE_CAPTURES=dossier cargo test -- --ignored vrai_mpv`
     #[test]

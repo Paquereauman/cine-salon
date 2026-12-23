@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod autostart;
+mod codecs;
 mod core;
 mod discover;
 mod images;
@@ -27,6 +28,10 @@ fn main() {
             Ok(s) => return println!("{s}"),
             Err(e) => { eprintln!("{e}"); std::process::exit(1) }
         },
+        Some("--codecs") => match codecs::command_line() {
+            Ok(s) => return println!("{s}"),
+            Err(e) => { eprintln!("{e}"); std::process::exit(1) }
+        },
         _ => {}
     }
     if args.first().map(String::as_str) == Some("--scan") { return scan_report() }
@@ -35,6 +40,7 @@ fn main() {
     remote::start(core.clone());
     pad::start(core.clone());
     update::start(core.clone());
+    codecs::start(core.clone());
     let full = core.cfg.lock().unwrap().fullscreen && std::env::var("CINE_SCRIPT").is_err();
     let window = eframe::egui::ViewportBuilder::default().with_title("Ciné Salon").with_app_id("cine-salon")
         .with_inner_size([1280.0, 720.0]).with_min_inner_size([640.0, 360.0]).with_fullscreen(full)

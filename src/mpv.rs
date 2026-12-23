@@ -31,6 +31,12 @@ pub fn find() -> Option<PathBuf> {
     places.into_iter().find(|p| p.is_file())
 }
 
+/// La version Flatpak de mpv embarque ses propres codecs : secours quand celle du système échoue.
+pub fn flatpak() -> bool {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    cfg!(target_os = "linux") && [PathBuf::from("/var/lib/flatpak"), home.join(".local/share/flatpak")].iter().any(|d| d.join("app/io.mpv.Mpv/current").exists())
+}
+
 pub struct Mpv {
     pub child: Child,
     rpc: BufReader<Conn>,
@@ -40,15 +46,20 @@ pub struct Mpv {
 
 impl Mpv {
     /// Lance mpv ; `on_event` reçoit chaque événement depuis un fil à part.
-    pub fn start(args: &[String], file: &str, watch: &[&str], on_event: impl Fn(Value) + Send + 'static) -> Result<Mpv, String> {
+    pub fn start(boxed: bool, args: &[String], file: &str, watch: &[&str], on_event: impl Fn(Value) + Send + 'static) -> Result<Mpv, String> {
         static COUNT: AtomicU32 = AtomicU32::new(0);
-        let exe = find().ok_or("mpv n'est pas installé")?;
         let name = format!("cine-salon-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
         let path = if cfg!(windows) { format!(r"\\.\pipe\{name}") } else {
-            let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+            // un chemin que le bac à sable de Flatpak voit aussi
+            let dir = if boxed { crate::store::DATA.to_string_lossy().into_owned() } else { std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into()) };
             format!("{dir}/{name}")
         };
-        let mut child = Command::new(exe).arg(format!("--input-ipc-server={path}")).args(args).arg("--").arg(file)
+        let mut command = if boxed {
+            let mut c = Command::new("flatpak");
+            c.args(["run", "--die-with-parent", "--filesystem=host:ro"]).arg(format!("--filesystem={}", crate::store::DATA.display())).arg("io.mpv.Mpv");
+            c
+        } else { Command::new(find().ok_or("mpv n'est pas installé")?) };
+        let mut child = command.arg(format!("--input-ipc-server={path}")).args(args).arg("--").arg(file)
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("mpv ne démarre pas : {e}"))?;
         let limit = Instant::now() + Duration::from_secs(20);
         let mut open = || loop {

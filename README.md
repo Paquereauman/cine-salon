@@ -27,6 +27,8 @@ bash installer-nobara.sh
 
 À lancer en utilisateur normal (le script refuse root). Le script installe mpv s'il manque et télécharge la dernière version publiée ; un programme nommé `cine-salon-linux` placé à côté du script est utilisé à la place. Le programme est copié dans `~/.local/bin/cine-salon` et « Ciné Salon » apparaît dans le menu des applications. Si firewalld est actif, le script propose d'ouvrir `8790/tcp` pour le téléphone. Relançable sans danger.
 
+Le script lance aussi `cine-salon --codecs` : il met à jour mpv, FFmpeg et les pilotes vidéo, puis ajoute ce qui manque (sur Fedora, depuis RPM Fusion). La même chose se fait dans **Réglages > Codecs vidéo**. Si une vidéo refuse de s'ouvrir, le lecteur réessaie sans la carte graphique, puis avec mpv en Flatpak s'il est installé. Les traces sont dans `~/.cine-salon/lecteur-*.log` et `codecs.log`.
+
 ### Windows
 
 Prérequis : PowerShell 5.1 et Rust avec la toolchain stable MSVC (`cargo`). Sans droits administrateur :

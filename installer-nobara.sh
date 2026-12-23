@@ -12,11 +12,6 @@ applications_dir="$HOME/.local/share/applications"
 desktop_file="$applications_dir/cine-salon.desktop"
 app_bin="$bin_dir/cine-salon"
 
-if ! rpm -q mpv >/dev/null 2>&1; then
-  echo "Installation du lecteur mpv…"
-  sudo dnf install -y mpv
-fi
-
 mkdir -p "$bin_dir" "$applications_dir"
 
 # Programme déjà compilé à côté du script, sinon la dernière version publiée sur GitHub.
@@ -32,6 +27,9 @@ chmod 0755 "$tmp/cine-salon"
 "$tmp/cine-salon" --version >/dev/null   # un fichier abîmé n'est pas installé
 install -m 0755 "$tmp/cine-salon" "$app_bin.new"
 mv -f "$app_bin.new" "$app_bin"          # fonctionne même si Ciné Salon est ouvert
+
+echo "Lecteur et codecs vidéo : installation et mise à jour…"
+"$app_bin" --codecs || echo "Les codecs sont incomplets : réessaie plus tard dans Réglages, Codecs vidéo." >&2
 
 cat > "$desktop_file" <<EOF
 [Desktop Entry]

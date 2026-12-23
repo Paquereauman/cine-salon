@@ -1091,6 +1091,19 @@ impl App {
         };
         pen.setting("Mise à jour", r(90.0, y, row_w, 64.0), &label, value, |a| update::press(&a.core));
         y += step;
+        if cfg!(target_os = "linux") {
+            use crate::codecs::{self, State::*};
+            let (label, value) = match codecs::state() {
+                Unknown | Checking => ("Codecs vidéo", "Je regarde…"),
+                Installing => ("Codecs vidéo : installation en cours", "Patiente…"),
+                Known(h) if !h.player => ("Codecs vidéo : le lecteur mpv manque", "Installer"),
+                Known(h) if !h.decoders => ("Codecs vidéo : il en manque", "Installer"),
+                Known(h) if !h.gpu => ("Codecs vidéo : la carte graphique n'aide pas", "Installer"),
+                Known(_) => ("Codecs vidéo : complets", "Mettre à jour"),
+            };
+            pen.setting("Codecs vidéo", r(90.0, y, row_w, 64.0), label, value, |a| codecs::press(&a.core));
+            y += step;
+        }
         for folder in &cfg.folders {
             let f = folder.clone();
             pen.setting(&format!("dossier/{f}"), r(90.0, y, row_w, 64.0), folder, "Retirer", move |a| {

@@ -16,10 +16,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config ffmpeg
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo test --locked
       - run: cargo build --release --locked
+      - if: runner.os == 'Linux'
+        run: |
+          bash essais.sh essais/videos
+          cp "$(ls -t target/debug/deps/cine_salon-* | grep -v '\.d$' | head -1)" essais/tests
+      - if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with: { name: essais, path: essais, if-no-files-found: error }
       - shell: bash
         run: cp target/release/${{ matrix.bin }} ${{ matrix.asset }}
       - uses: actions/upload-artifact@v4
@@ -34,7 +41,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with: { name: cine-salon-linux }
+      - uses: actions/download-artifact@v4
+        with: { name: essais, path: /tmp/essais }
       - run: |
+          chmod -R a+rX /tmp/essais && chmod a+x /tmp/essais/tests
           dnf install -y sudo xorg-x11-server-Xvfb mesa-dri-drivers mesa-libGL mesa-libEGL libxkbcommon libxkbcommon-x11 libX11 libXcursor libXi libXrandr procps-ng curl
           useradd -m bat && echo 'bat ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/bat
           for f in 'Movies/Alien (1979)/Alien.1979.1080p.mkv' 'Films_Organises/Amélie (2001).mkv' 'Other/prive.mkv'; do
@@ -43,6 +53,15 @@ jobs:
           mkdir /tmp/essai && cp installer-nobara.sh cine-salon-linux /tmp/essai && chown -R bat /run/media/bat /tmp/essai
       - name: Installer
         run: sudo -iu bat bash /tmp/essai/installer-nobara.sh </dev/null
+      - name: Codecs complets
+        run: |
+          rpm -q mpv libavcodec-freeworld
+          sudo -iu bat .local/bin/cine-salon --codecs
+      - name: Vraies lectures
+        run: |
+          sudo -iu bat env LIBGL_ALWAYS_SOFTWARE=1 CINE_ESSAIS=/tmp/essais/videos timeout 400 xvfb-run -a -s '-screen 0 1280x720x24' /tmp/essais/tests --ignored --nocapture --test-threads=1 vraies_lectures vrai_decodage
+      - if: failure()
+        run: tail -n 40 /home/bat/.cine-salon/lecteur-*.log
       - name: Dossiers détectés
         run: |
           sudo -iu bat .local/bin/cine-salon --scan | tee scan.txt
@@ -56,9 +75,30 @@ jobs:
           sudo -iu bat env LIBGL_ALWAYS_SOFTWARE=1 timeout 15 xvfb-run -a .local/bin/cine-salon || code=$?
           test "$code" = 124
 
+  # Sans mpv dans le système : le secours Flatpak doit prendre le relais.
+  flatpak:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: essais, path: essais }
+      - run: |
+          sudo apt-get update && sudo apt-get install -y flatpak xvfb dbus-x11
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          sudo flatpak install -y --noninteractive flathub io.mpv.Mpv
+          chmod +x essais/tests
+      - run: |
+          ! command -v mpv
+          export XDG_RUNTIME_DIR="$HOME/run" CINE_ESSAIS="$PWD/essais/videos" LIBGL_ALWAYS_SOFTWARE=1
+          mkdir -m 700 -p "$XDG_RUNTIME_DIR"
+          dbus-run-session xvfb-run -a -s '-screen 0 1280x720x24' timeout 400 essais/tests --ignored --nocapture vraies_lectures
+      - if: failure()
+        run: tail -n 40 ~/.cine-salon/lecteur-*.log
+
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: fedora
+    needs: [fedora, flatpak]
     runs-on: ubuntu-latest
     permissions:
       contents: write
