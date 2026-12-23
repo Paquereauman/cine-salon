@@ -115,7 +115,7 @@ impl Core {
         self.player().play(Request {
             id: f.id.clone(), title: f.title.clone(), file: v.path.clone(), start: if from_start { 0.0 } else { f.state.pos },
             aid: f.state.aid, sid: f.state.sid, volume: c.volume, sub_scale: c.sub_scale, sub_style: c.sub_style,
-            french: c.audio == "fr", fullscreen: c.fullscreen, subs_online: c.subs_online,
+            french: c.audio == "fr", fullscreen: c.fullscreen, subs_online: c.subs_online, match_refresh: c.match_refresh,
         });
     }
 

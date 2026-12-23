@@ -45,15 +45,19 @@ pub struct Config {
     /// Style d'ambiance : "kalimba", "pluie", "salon" ou "off".
     #[serde(default = "default_ambient_style")]
     pub ambient_style: String,
+    /// Adapte la fréquence de l'écran (ex. 23,98 Hz) au film pendant la lecture (KDE Wayland).
+    #[serde(default = "default_true")]
+    pub match_refresh: bool,
 }
 
 fn default_ambient_style() -> String { "kalimba".into() }
+fn default_true() -> bool { true }
 
 impl Default for Config {
     fn default() -> Self {
         Config {
             folders: vec![], find_folders: true, port: 8790, audio: "fr".into(), volume: 80, sub_scale: 1.0, sub_style: 0, fullscreen: true, subs_online: true,
-            lan_ip: String::new(), tmdb_key: String::new(), remote_token: String::new(), tidy_mode: "lien".into(), tidy_auto: false, sound_ui: true, sound_ambient: true, ambient_style: default_ambient_style(),
+            lan_ip: String::new(), tmdb_key: String::new(), remote_token: String::new(), tidy_mode: "lien".into(), tidy_auto: false, sound_ui: true, sound_ambient: true, ambient_style: default_ambient_style(), match_refresh: true,
         }
     }
 }

@@ -28,6 +28,7 @@ pub struct Request {
     pub french: bool,
     pub fullscreen: bool,
     pub subs_online: bool,
+    pub match_refresh: bool,
 }
 
 /// Où en est le film ; envoyé toutes les 15 s puis à la fin.
@@ -133,9 +134,9 @@ impl Player {
     pub fn active(&self) -> bool { self.snap.lock().unwrap().is_some() }
 }
 
-const WATCHED: [&str; 27] = ["pause", "time-pos", "duration", "volume", "mute", "sub-scale", "sub-delay", "sub-pos", "sub-visibility",
+const WATCHED: [&str; 28] = ["pause", "time-pos", "duration", "volume", "mute", "sub-scale", "sub-delay", "sub-pos", "sub-visibility",
     "sid", "aid", "track-list", "chapter", "chapter-list", "speed", "audio-delay", "af", "panscan", "brightness", "osd-dimensions",
-    "mouse-pos", "demuxer-cache-time", "paused-for-cache", "fullscreen", "video-params", "hwdec-current", "frame-drop-count"];
+    "mouse-pos", "demuxer-cache-time", "paused-for-cache", "fullscreen", "video-params", "hwdec-current", "frame-drop-count", "container-fps"];
 
 /// Façons de lire, de la plus rapide à la plus tolérante.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -178,6 +179,100 @@ fn has_video_params(v: &Value) -> bool {
     v["w"].as_f64().is_some_and(|w| w > 0.0)
 }
 
+/// Adapte automatiquement la fréquence de l'écran (ex. 23,98 Hz sur KDE Wayland) au film, puis la restaure à l'arrêt.
+struct ScreenMode {
+    output: String,
+    restore_id: String,
+}
+
+impl ScreenMode {
+    fn apply(target_fps: f64) -> Option<Self> {
+        if !cfg!(target_os = "linux") { return None }
+        let out = std::process::Command::new("kscreen-doctor").arg("-o").output().ok()?;
+        if !out.status.success() { return None }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let (output, orig_id, new_id) = parse_kscreen_mode(&text, target_fps)?;
+        let ok = std::process::Command::new("kscreen-doctor")
+            .arg(format!("output.{output}.mode.{new_id}"))
+            .status().ok()?.success();
+        ok.then_some(ScreenMode { output, restore_id: orig_id })
+    }
+}
+
+impl Drop for ScreenMode {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("kscreen-doctor")
+            .arg(format!("output.{}.mode.{}", self.output, self.restore_id))
+            .status();
+    }
+}
+
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            for n in chars.by_ref() {
+                if n.is_ascii_alphabetic() { break }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Trouve la sortie active, son mode courant et le mode à la même résolution dont la fréquence correspond au film.
+fn parse_kscreen_mode(raw: &str, target_fps: f64) -> Option<(String, String, String)> {
+    let clean = strip_ansi(raw);
+    let mut cur_output = String::new();
+    let mut enabled = false;
+    let mut connected = false;
+    let mut modes: Vec<(String, String, f64, bool)> = vec![];
+
+    let pick = |output: &str, modes: &[(String, String, f64, bool)]| -> Option<(String, String, String)> {
+        let (orig_id, res, cur_hz, _) = modes.iter().find(|m| m.3)?;
+        let exact = modes.iter()
+            .filter(|m| &m.1 == res && (m.2 - target_fps).abs() < 0.15)
+            .min_by(|a, b| (a.2 - target_fps).abs().total_cmp(&(b.2 - target_fps).abs()));
+        let double = modes.iter()
+            .filter(|m| &m.1 == res && (m.2 - target_fps * 2.0).abs() < 0.15)
+            .min_by(|a, b| (a.2 - target_fps * 2.0).abs().total_cmp(&(b.2 - target_fps * 2.0).abs()));
+        let chosen = exact.or(double)?;
+        if &chosen.0 == orig_id || (chosen.2 - cur_hz).abs() < 0.15 { return None }
+        Some((output.to_string(), orig_id.clone(), chosen.0.clone()))
+    };
+
+    for line in clean.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("Output:") {
+            if enabled && connected {
+                if let Some(found) = pick(&cur_output, &modes) { return Some(found) }
+            }
+            cur_output = rest.split_whitespace().nth(1).unwrap_or("").to_string();
+            (enabled, connected) = (false, false);
+            modes.clear();
+        } else if t == "enabled" {
+            enabled = true;
+        } else if t == "connected" {
+            connected = true;
+        } else if let Some(rest) = t.strip_prefix("Modes:") {
+            for tok in rest.split_whitespace() {
+                let is_cur = tok.contains('*');
+                let tok = tok.trim_end_matches(['*', '!']);
+                let Some((id, mode)) = tok.split_once(':') else { continue };
+                let Some((res, hz_s)) = mode.split_once('@') else { continue };
+                let Ok(hz) = hz_s.parse::<f64>() else { continue };
+                modes.push((id.to_string(), res.to_string(), hz, is_cur));
+            }
+        }
+    }
+    if enabled && connected {
+        return pick(&cur_output, &modes);
+    }
+    None
+}
+
 /// `sid` retenu quand la piste choisie est un sous-titre téléchargé : son numéro change d'une fois à l'autre.
 const ONLINE: i64 = 9999;
 
@@ -192,7 +287,8 @@ fn arguments(r: &Request, way: Way) -> Vec<String> {
     // cache des shaders libplacebo/gpu-next + profil HDR adapté au GPU (ultra-léger sur Vega 8, qualité maximale ailleurs)
     if way != Way::Plain {
         if is_light_gpu() {
-            a.extend(["--dither=no", "--tone-mapping=reinhard"].map(String::from));
+            // Mesuré sur Vega 8 (1917 4K HDR) : 0 drop/s, sans scintillement ni clipping HDR.
+            a.extend(["--dither=no", "--tone-mapping=reinhard", "--target-colorspace-hint=auto"].map(String::from));
         } else {
             a.extend(["--dither=fruit", "--tone-mapping=bt.2446a"].map(String::from));
         }
@@ -238,6 +334,8 @@ fn session(req: &Request, way: Way, round: u64, tx: &Sender<Msg>, rx: &Receiver<
     let light = cfg!(target_os = "linux") && way != Way::Plain;
     let (mut finer, mut drops) = (None, (now, 0.0));
     let mut slow_told = way != Way::Fast || !cfg!(target_os = "linux");
+    let mut screen_mode: Option<ScreenMode> = None;
+    let mut mode_checked = !req.match_refresh;
     if way != Way::Fast { s.say("Lecture difficile, j'essaie autrement…", 4.0) }
     loop {
         let wait = if s.busy() { 200 } else { 1000 };
@@ -278,6 +376,13 @@ fn session(req: &Request, way: Way, round: u64, tx: &Sender<Msg>, rx: &Receiver<
             Ok(_) => draw = false,
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if !mode_checked && s.has_picture() {
+            let fps = s.num("container-fps", 0.0);
+            if fps > 10.0 {
+                mode_checked = true;
+                screen_mode = ScreenMode::apply(fps);
+            }
         }
         // Le son avance mais aucune image n'est sortie : décodeur absent ou pilote en panne.
         if error.is_none() && s.no_picture() && s.pos > req.start + 2.5 {
@@ -323,6 +428,7 @@ fn session(req: &Request, way: Way, round: u64, tx: &Sender<Msg>, rx: &Receiver<
     let mut r = Report { done: true, eof, error, ..s.report(&req.id) };
     // Affichage refusé ou pilote en panne : mpv s'arrête sans événement, seul son code de sortie le dit.
     let code = s.mpv.finish();
+    drop(screen_mode);
     if !r.eof && r.error.is_none() && code.is_some_and(|c| c != 0) { r.error = Some("Le lecteur s'est arrêté".into()) }
     r
 }
@@ -532,7 +638,7 @@ impl Session {
     fn visible(&self) -> bool { Instant::now() < self.show || self.yes("pause") }
     fn busy(&self) -> bool {
         let n = Instant::now();
-        !self.menu.is_empty() || n < self.show || n < self.vol || self.toast.is_some() || !self.sent.is_empty()
+        !self.menu.is_empty() || n < self.show || n < self.vol || self.toast.is_some() || !self.sent.is_empty() || self.show_fps
     }
     fn volume(&mut self, d: f64) {
         if d > 0.0 && self.yes("mute") { self.set("mute", false) }
@@ -787,8 +893,10 @@ impl Session {
             "fullscreen" => self.set("fullscreen", !self.yes("fullscreen")),
             "fps" => {
                 self.show_fps = !self.show_fps;
-                self.set("osd-status-msg", if self.show_fps { "${estimated-display-fps} fps · ${video-params/w}x${video-params/h} · ${hwdec-current} · ${frame-drop-count} drops" } else { "" });
-                self.set("osd-level", if self.show_fps { 3 } else { 0 });
+                // Pas d'osd-status-msg permanent (sur Vega 8, mpv le redessine à chaque image et ajoute ~50 drops).
+                // Notre badge léger est dessiné dans draw() au plus 1 fois/seconde via osd-overlay.
+                self.set("osd-level", 0);
+                self.set("osd-status-msg", "");
                 self.say(if self.show_fps { "Compteur FPS affiché (touche D)" } else { "Compteur FPS masqué" }, 1.6);
             }
             "stop" => { self.mpv.call(json!(["quit"])); }
@@ -962,6 +1070,17 @@ impl Session {
             self.rect((self.width - tw) / 2.0, 40.0, tw, 52.0, INK, 40, 14.0, 0);
             self.text(5, self.width / 2.0, 66.0, 23.0, &t, PAPER, true, 0.0);
         }
+        if self.show_fps {
+            let fps = self.num("container-fps", 0.0);
+            let w = self.props.get("video-params").and_then(|v| v["w"].as_i64()).unwrap_or(0);
+            let h = self.props.get("video-params").and_then(|v| v["h"].as_i64()).unwrap_or(0);
+            let hw = self.props.get("hwdec-current").and_then(Value::as_str).unwrap_or("cpu");
+            let drops = self.num("frame-drop-count", 0.0) as i64;
+            let label = format!("{fps:.3} fps · {w}x{h} · {hw} · {drops} drops");
+            let lw = measure(&label, 19.0) + 32.0;
+            self.rect(28.0, 24.0, lw, 40.0, INK, 55, 10.0, 0);
+            self.text(4, 44.0, 44.0, 19.0, &label, PAPER, false, 0.0);
+        }
         if self.buf != self.sent {
             let kind = if self.buf.is_empty() { "none" } else { "ass-events" };
             self.mpv.call(json!({"name": "osd-overlay", "id": 1, "format": kind, "data": self.buf, "res_x": self.width.round() as i64, "res_y": H as i64, "z": 100}));
@@ -1081,6 +1200,20 @@ mod tests {
         println!("{:#?}", p.snap.lock().unwrap().as_ref().unwrap().subs);
         p.act("stop", 0.0, "telephone");
         rx.iter().find(|r| r.done).unwrap();
+    }
+
+    #[test]
+    fn detecte_frequence_ecran_kscreen() {
+        let sample = "\
+Output: 1 HDMI-A-1 d537f481
+\tenabled
+\tconnected
+\tModes:  1:1920x1080@60.00*!  2:1920x1080@60.00  3:1920x1080@59.94  4:1920x1080@50.00  5:1920x1080@30.00  6:1920x1080@29.97  7:1920x1080@24.00  8:1920x1080@23.98
+";
+        assert_eq!(parse_kscreen_mode(sample, 23.976), Some(("HDMI-A-1".into(), "1".into(), "8".into())));
+        assert_eq!(parse_kscreen_mode(sample, 24.0), Some(("HDMI-A-1".into(), "1".into(), "7".into())));
+        assert_eq!(parse_kscreen_mode(sample, 25.0), Some(("HDMI-A-1".into(), "1".into(), "4".into())));
+        assert_eq!(parse_kscreen_mode(sample, 60.0), None);
     }
 
     #[test]

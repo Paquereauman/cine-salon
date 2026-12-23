@@ -1151,6 +1151,9 @@ impl App {
         let on = cfg.sound_ui;
         pen.setting("Sons de navigation", r(90.0, y, row_w, 64.0), "Sons quand je me déplace", if on { "Oui" } else { "Non" }, move |a| a.config(|c| c.sound_ui = !on));
         y += step;
+        let mr = cfg.match_refresh;
+        pen.setting("Adapter l'écran au film", r(90.0, y, row_w, 64.0), "Fréquence cinéma (ex. 23,98 Hz)", if mr { "Oui" } else { "Non" }, move |a| a.config(|c| c.match_refresh = !mr));
+        y += step;
         let cur = if !cfg.sound_ambient { "off" } else { cfg.ambient_style.as_str() };
         let (amb_label, next_style) = match cur {
             "kalimba" => ("Boîte à musique", "pluie"),
