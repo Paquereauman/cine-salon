@@ -1151,8 +1151,19 @@ impl App {
         let on = cfg.sound_ui;
         pen.setting("Sons de navigation", r(90.0, y, row_w, 64.0), "Sons quand je me déplace", if on { "Oui" } else { "Non" }, move |a| a.config(|c| c.sound_ui = !on));
         y += step;
-        let on = cfg.sound_ambient;
-        pen.setting("Ambiance sonore", r(90.0, y, row_w, 64.0), "Musique d'ambiance dans les menus", if on { "Oui" } else { "Non" }, move |a| a.config(|c| c.sound_ambient = !on));
+        let cur = if !cfg.sound_ambient { "off" } else { cfg.ambient_style.as_str() };
+        let (amb_label, next_style) = match cur {
+            "kalimba" => ("Boîte à musique", "pluie"),
+            "pluie" => ("Pluie douce", "salon"),
+            "salon" => ("Nappe feutrée", "off"),
+            _ => ("Silence", "kalimba"),
+        };
+        pen.setting("Ambiance sonore", r(90.0, y, row_w, 64.0), "Ambiance dans les menus", amb_label, move |a| {
+            a.config(|c| {
+                c.ambient_style = next_style.into();
+                c.sound_ambient = next_style != "off";
+            });
+        });
         y += step;
         let boot = crate::autostart::enabled();
         pen.setting("Démarrer avec l'ordinateur", r(90.0, y, row_w, 64.0), "Démarrer avec l'ordinateur", if boot { "Oui" } else { "Non" }, move |a| {

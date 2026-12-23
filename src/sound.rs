@@ -10,6 +10,20 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Fx { Move, Ok, Back }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Ambient { Off, MusicBox, Rain, Pad }
+impl Ambient {
+    fn from_cfg(on: bool, style: &str) -> Ambient {
+        if !on { return Ambient::Off }
+        match style {
+            "pluie" => Ambient::Rain,
+            "salon" => Ambient::Pad,
+            "off" => Ambient::Off,
+            _ => Ambient::MusicBox,
+        }
+    }
+}
+
 static FX: OnceLock<Sender<Fx>> = OnceLock::new();
 
 pub fn play(f: Fx) { if let Some(t) = FX.get() { let _ = t.send(f); } }
@@ -30,18 +44,22 @@ pub fn start(core: Arc<Core>) {
                 Err(_) => return,
             };
             if core.player().active() { out = None; continue }
-            let (ui, music) = { let c = core.cfg.lock().unwrap(); (c.sound_ui, c.sound_ambient) };
-            let music = music && core.focused.load(Relaxed);
+            let ambient = {
+                let c = core.cfg.lock().unwrap();
+                Ambient::from_cfg(c.sound_ambient, &c.ambient_style)
+            };
+            let mode = if core.focused.load(Relaxed) { ambient } else { Ambient::Off };
+            let active = mode != Ambient::Off;
             let fx = fx.filter(|_| ui);
             if out.as_ref().is_some_and(|o| o.broken.load(Relaxed)) { (out, retry) = (None, Some(Instant::now())) }
-            if fx.is_some() || music { used = Instant::now() }
-            if out.is_none() && (fx.is_some() || music) && retry.is_none_or(|t| t.elapsed().as_secs() > 5) {
+            if fx.is_some() || active { used = Instant::now() }
+            if out.is_none() && (fx.is_some() || active) && retry.is_none_or(|t| t.elapsed().as_secs() > 5) {
                 out = Out::open();
                 retry = out.is_none().then(Instant::now);
             }
             if let Some(o) = &out {
                 let mut m = o.mix.lock().unwrap();
-                m.music = music;
+                m.mode = mode;
                 if let Some(f) = fx { m.hit(f) }
             }
             if used.elapsed().as_secs() > 8 { out = None }
@@ -95,7 +113,15 @@ const CHORD_SECS: f32 = 16.0;
 /// Notes pentatoniques majeures douces (façon kalimba / piano feutré apaisant).
 const BELLS: [f32; 6] = [261.63, 293.66, 329.63, 392.00, 440.00, 523.25];
 
-/// Générateur de bruit rose stéréo doux (filtre de Paul Kellet), pour un souffle ASMR velouté.
+/// Petite mélodie douce façon boîte à musique / kalimba (majeure, lumineuse, zéro dissonance ni bourdon).
+const MELODY: [(f32, f32); 16] = [
+    (261.63, 0.70), (329.63, 0.70), (392.00, 0.70), (523.25, 1.30),
+    (440.00, 0.70), (392.00, 0.70), (329.63, 1.40), (0.0, 0.70),
+    (349.23, 0.70), (440.00, 0.70), (523.25, 0.70), (440.00, 1.10),
+    (392.00, 0.70), (329.63, 0.70), (293.66, 0.90), (261.63, 2.20),
+];
+
+/// Générateur de bruit rose stéréo doux (filtre de Paul Kellet), pour la pluie naturelle.
 struct PinkNoise { b0: f32, b1: f32, b2: f32, lp: f32 }
 impl PinkNoise {
     fn new() -> Self { Self { b0: 0.0, b1: 0.0, b2: 0.0, lp: 0.0 } }
@@ -103,7 +129,7 @@ impl PinkNoise {
         self.b0 = 0.99765 * self.b0 + white * 0.0990460;
         self.b1 = 0.96300 * self.b1 + white * 0.2965164;
         self.b2 = 0.57000 * self.b2 + white * 1.0526913;
-        let pink = (self.b0 + self.b1 + self.b2 + white * 0.1848) * 0.045;
+        let pink = (self.b0 + self.b1 + self.b2 + white * 0.1848) * 0.060;
         self.lp += (pink - self.lp) * alpha;
         self.lp
     }
@@ -111,12 +137,14 @@ impl PinkNoise {
 
 struct Mixer {
     rate: f32,
-    music: bool,
+    mode: Ambient,
     level: f32,
     /// Position dans la suite d'accords, en secondes
     at: f32,
     voices: [[f32; 8]; 2],
     bell: u32,
+    mel_step: usize,
+    mel_wait: u32,
     seed: u32,
     notes: Vec<Note>,
     last: Option<Instant>,
@@ -135,11 +163,13 @@ impl Mixer {
     fn new(rate: f32) -> Mixer {
         Mixer {
             rate,
-            music: false,
+            mode: Ambient::Off,
             level: 0.0,
             at: 0.0,
             voices: [[0.0; 8]; 2],
             bell: (rate * 5.0) as u32,
+            mel_step: 0,
+            mel_wait: (rate * 0.5) as u32,
             seed: 7,
             notes: Vec::with_capacity(32),
             last: None,
@@ -195,52 +225,69 @@ impl Mixer {
         }
     }
     fn next(&mut self) -> (f32, f32) {
-        // montée veloutée en 4 s, descente douce en 0.8 s
-        let secs = if self.music { 4.0 } else { -0.8 };
+        // montée douce en 2.5 s, descente douce en 0.8 s
+        let secs = if self.mode != Ambient::Off { 2.5 } else { -0.8 };
         self.level = (self.level + 1.0 / (secs * self.rate)).clamp(0.0, 1.0);
         let (mut l, mut r) = (0.0, 0.0);
         if self.level > 0.0 {
             self.at = (self.at + 1.0 / self.rate) % (CHORD_SECS * CHORDS.len() as f32);
-            let (n, t) = ((self.at / CHORD_SECS) as usize % CHORDS.len(), self.at % CHORD_SECS / CHORD_SECS);
-            let breath = 0.93 + 0.07 * (self.at * TAU / 12.0).sin();
-            // chaque accord monte et descend en se fondant dans le suivant
-            for (k, vol) in [(n, (t * TAU / 4.0).cos()), ((n + 1) % CHORDS.len(), (t * TAU / 4.0).sin())] {
-                let vol = vol * breath;
-                for (i, hz) in CHORDS[k].iter().enumerate() {
-                    for side in 0..2 {
-                        let p = &mut self.voices[k % 2][i * 2 + side];
-                        *p = (*p + hz * (1.0 + 0.0005 * (side as f32 - 0.5)) / self.rate).fract();
-                        let s = (*p * TAU).sin();
-                        let s = (s + 0.04 * s * s * s) * vol * [0.038, 0.030, 0.024, 0.018][i];
-                        if side == 0 { l += s; r += s * 0.60 } else { r += s; l += s * 0.60 }
+            match self.mode {
+                Ambient::Off => {}
+                Ambient::MusicBox => {
+                    // Douce boîte à musique / kalimba : zéro nappe, zéro bruit de fond, juste une mélodie lumineuse.
+                    self.mel_wait = self.mel_wait.saturating_sub(1);
+                    if self.mel_wait == 0 {
+                        let (hz, beat) = MELODY[self.mel_step];
+                        self.mel_step = (self.mel_step + 1) % MELODY.len();
+                        if hz > 0.0 {
+                            let pan = 0.36 + (self.mel_step % 4) as f32 * 0.09;
+                            let g = 0.068 * self.level;
+                            self.note(hz, g, 2.1, 0.0, pan, 0.012);
+                            self.note(hz * 2.0, g * 0.14, 0.9, 0.0, 1.0 - pan, 0.015);
+                        }
+                        self.mel_wait = (beat * self.rate) as u32;
                     }
                 }
-            }
-            // filtrage passe-bas clair et soyeux (chaleur sans lourdeur)
-            let pad_alpha = (TAU * 1200.0 / self.rate).min(0.45);
-            self.pad_lp.0 += (l - self.pad_lp.0) * pad_alpha;
-            self.pad_lp.1 += (r - self.pad_lp.1) * pad_alpha;
-            (l, r) = (self.pad_lp.0, self.pad_lp.1);
+                Ambient::Rain => {
+                    // Pluie naturelle et chaleureuse uniquement : zéro note synthétique.
+                    let rain_alpha = (TAU * 620.0 / self.rate).min(0.32);
+                    let wl = self.white();
+                    let wr = self.white();
+                    let rl = self.rain_l.next(wl, rain_alpha);
+                    let rr = self.rain_r.next(wr, rain_alpha);
+                    let swell = 0.88 + 0.12 * (self.at * TAU / 19.0).sin();
+                    l += rl * 0.115 * swell * self.level;
+                    r += rr * 0.115 * swell * self.level;
+                }
+                Ambient::Pad => {
+                    let (n, t) = ((self.at / CHORD_SECS) as usize % CHORDS.len(), self.at % CHORD_SECS / CHORD_SECS);
+                    let breath = 0.93 + 0.07 * (self.at * TAU / 12.0).sin();
+                    for (k, vol) in [(n, (t * TAU / 4.0).cos()), ((n + 1) % CHORDS.len(), (t * TAU / 4.0).sin())] {
+                        let vol = vol * breath;
+                        for (i, hz) in CHORDS[k].iter().enumerate() {
+                            for side in 0..2 {
+                                let p = &mut self.voices[k % 2][i * 2 + side];
+                                *p = (*p + hz * (1.0 + 0.0005 * (side as f32 - 0.5)) / self.rate).fract();
+                                let s = (*p * TAU).sin();
+                                let s = (s + 0.04 * s * s * s) * vol * [0.038, 0.030, 0.024, 0.018][i];
+                                if side == 0 { l += s; r += s * 0.60 } else { r += s; l += s * 0.60 }
+                            }
+                        }
+                    }
+                    let pad_alpha = (TAU * 1200.0 / self.rate).min(0.45);
+                    self.pad_lp.0 += (l - self.pad_lp.0) * pad_alpha;
+                    self.pad_lp.1 += (r - self.pad_lp.1) * pad_alpha;
+                    (l, r) = (self.pad_lp.0 * self.level, self.pad_lp.1 * self.level);
 
-            // léger souffle doux et régulier (comme une pièce calme et chaleureuse)
-            let rain_alpha = (TAU * 480.0 / self.rate).min(0.30);
-            let wl = self.white();
-            let wr = self.white();
-            let rl = self.rain_l.next(wl, rain_alpha);
-            let rr = self.rain_r.next(wr, rain_alpha);
-            l += rl * 0.014;
-            r += rr * 0.014;
-
-            (l, r) = (l * self.level, r * self.level);
-
-            // gouttes / kalimba clairsemées et lumineuses
-            self.bell = self.bell.saturating_sub(1);
-            if self.bell == 0 {
-                let (hz, pan, wait) = (BELLS[(self.rnd() * 5.99) as usize], 0.28 + self.rnd() * 0.44, 4.5 + self.rnd() * 5.5);
-                let g = 0.034 * self.level;
-                self.note(hz, g, 4.6, 0.0, pan, 0.045);
-                self.note(hz * 2.0, g * 0.10, 2.0, 0.0, 1.0 - pan, 0.060);
-                self.bell = (wait * self.rate) as u32;
+                    self.bell = self.bell.saturating_sub(1);
+                    if self.bell == 0 {
+                        let (hz, pan, wait) = (BELLS[(self.rnd() * 5.99) as usize], 0.28 + self.rnd() * 0.44, 4.5 + self.rnd() * 5.5);
+                        let g = 0.034 * self.level;
+                        self.note(hz, g, 4.6, 0.0, pan, 0.045);
+                        self.note(hz * 2.0, g * 0.10, 2.0, 0.0, 1.0 - pan, 0.060);
+                        self.bell = (wait * self.rate) as u32;
+                    }
+                }
             }
         }
         for n in &mut self.notes {
@@ -263,8 +310,9 @@ impl Mixer {
         self.reverb_lp.0 += (wet_l - self.reverb_lp.0) * rev_alpha;
         self.reverb_lp.1 += (wet_r - self.reverb_lp.1) * rev_alpha;
         let (rl, rr) = self.reverb_lp;
-        self.echo_a[self.head_a] = (l * 0.24 + rr * 0.34, r * 0.24 + rl * 0.34);
-        self.echo_b[self.head_b] = (l * 0.16 + ar * 0.26, r * 0.16 + al * 0.26);
+        let (fb_a, fb_b) = if self.mode == Ambient::MusicBox { (0.14, 0.10) } else { (0.24, 0.16) };
+        self.echo_a[self.head_a] = (l * fb_a + rr * 0.28, r * fb_a + rl * 0.28);
+        self.echo_b[self.head_b] = (l * fb_b + ar * 0.20, r * fb_b + al * 0.20);
         self.head_a = (self.head_a + 1) % self.echo_a.len();
         self.head_b = (self.head_b + 1) % self.echo_b.len();
         ((l + rl).clamp(-1.0, 1.0), (r + rr).clamp(-1.0, 1.0))
@@ -295,12 +343,15 @@ mod tests {
             assert!(top > 0.03 && top < 0.3 && jump < 0.04, "{f:?} {top} {jump}");
         }
         peak(&mut m, 6.0);
-        m.music = true;
-        let (top, jump) = peak(&mut m, 70.0);
-        assert!(top > 0.05 && top < 0.35 && jump < 0.02, "ambiance {top} {jump}");
-        m.music = false;
-        peak(&mut m, 12.0);
-        assert!(peak(&mut m, 1.0).0 < 0.001);
+        for mode in [Ambient::MusicBox, Ambient::Rain, Ambient::Pad] {
+            let mut m = Mixer::new(48000.0);
+            m.mode = mode;
+            let (top, jump) = peak(&mut m, 20.0);
+            assert!(top > 0.02 && top < 0.35 && jump < 0.03, "{mode:?} {top} {jump}");
+            m.mode = Ambient::Off;
+            peak(&mut m, 12.0);
+            assert!(peak(&mut m, 1.0).0 < 0.001, "{mode:?} fade");
+        }
     }
 
     /// Vraie carte son : `cargo test -- --ignored vraie_carte_son` ; `CINE_WAV=fichier` enregistre aussi l'ambiance.
@@ -308,13 +359,13 @@ mod tests {
     #[ignore]
     fn vraie_carte_son() {
         let o = Out::open().expect("pas de sortie audio");
-        o.mix.lock().unwrap().music = true;
+        o.mix.lock().unwrap().mode = Ambient::MusicBox;
         for f in [Fx::Move, Fx::Move, Fx::Ok, Fx::Back] { o.mix.lock().unwrap().hit(f); std::thread::sleep(Duration::from_millis(400)); }
         std::thread::sleep(Duration::from_secs(2));
         assert!(o.mix.lock().unwrap().level > 0.5 && !o.broken.load(Relaxed));
         if let Ok(f) = std::env::var("CINE_WAV") {
             let mut m = Mixer::new(48000.0);
-            m.music = true;
+            m.mode = Ambient::MusicBox;
             let pcm: Vec<u8> = (0..48000 * 64).flat_map(|_| { let (l, r) = m.next(); [l, r] }).flat_map(|s| ((s * 32767.0) as i16).to_le_bytes()).collect();
             std::fs::write(f, pcm).unwrap();
         }

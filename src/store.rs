@@ -42,13 +42,18 @@ pub struct Config {
     /// Petits sons quand on se déplace, musique d'ambiance dans les menus
     pub sound_ui: bool,
     pub sound_ambient: bool,
+    /// Style d'ambiance : "kalimba", "pluie", "salon" ou "off".
+    #[serde(default = "default_ambient_style")]
+    pub ambient_style: String,
 }
+
+fn default_ambient_style() -> String { "kalimba".into() }
 
 impl Default for Config {
     fn default() -> Self {
         Config {
             folders: vec![], find_folders: true, port: 8790, audio: "fr".into(), volume: 80, sub_scale: 1.0, sub_style: 0, fullscreen: true, subs_online: true,
-            lan_ip: String::new(), tmdb_key: String::new(), remote_token: String::new(), tidy_mode: "lien".into(), tidy_auto: false, sound_ui: true, sound_ambient: true,
+            lan_ip: String::new(), tmdb_key: String::new(), remote_token: String::new(), tidy_mode: "lien".into(), tidy_auto: false, sound_ui: true, sound_ambient: true, ambient_style: default_ambient_style(),
         }
     }
 }
