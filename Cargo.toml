@@ -1,6 +1,6 @@
 [package]
 name = "cine-salon"
-version = "1.2.11"
+version = "1.2.12"
 edition = "2021"
 description = "Bibliothèque de films pour le salon : manette, téléphone, mpv"
 

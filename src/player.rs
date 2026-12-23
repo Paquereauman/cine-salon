@@ -294,7 +294,8 @@ fn arguments(r: &Request, way: Way) -> Vec<String> {
         }
         a.push(format!("--gpu-shader-cache-dir={}", crate::store::DATA.join("shaders").display()));
     }
-    // pour comprendre une vidéo qui refuse de s'ouvrir ; réécrit à chaque lecture
+    // pour comprendre une vidéo qui refuse de s'ouvrir, sans saturer le disque avec des lignes de debug à chaque image
+    a.push("--msg-level=all=warn".into());
     a.push(format!("--log-file={}", crate::store::DATA.join(format!("lecteur-{way:?}.log").to_lowercase()).display()));
     a.push(if r.fullscreen { "--fs" } else { "--no-fs" }.into());
     if cfg!(test) || (cfg!(debug_assertions) && std::env::var_os("CINE_SCRIPT").is_some()) { a.extend(["--focus-on=never", "--geometry=+-4000+100", "--ao=null"].map(String::from)) }
