@@ -1,4 +1,5 @@
-//! Sous-titres trouvés en ligne : OpenSubtitles via Stremio, empreinte, classement et téléchargement.
+//! Sous-titres en ligne (OpenSubtitles via Stremio). Le nom de version ne prouve rien : un sous-titre n'est garanti que si
+//! l'empreinte du film est la bonne, ou si ses répliques tombent en même temps que celles d'une piste déjà calée sur ce fichier.
 use crate::names::fold;
 use crate::store::DATA;
 use serde_json::Value;
@@ -10,7 +11,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const BASE: &str = "https://opensubtitles-v3.strem.io";
 const MAX_BYTES: u64 = 3_000_000;
-const MAX_RESULTS: usize = 8;
+const MAX_RESULTS: usize = 12;
+/// Pistes comparées, et seuil dans chaque quart du film (bonne version : 0,67 à 1 ; mauvaise : 0,1 à 0,6).
+const MATCH: f64 = 0.65;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sub {
@@ -171,9 +174,22 @@ fn rank(file: &Path, mut subs: Vec<Sub>) -> Vec<Sub> {
     subs
 }
 
-pub fn candidates(imdb: &str, file: impl AsRef<Path>) -> Result<Vec<Sub>, String> {
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Lang { French, English, Chinese }
+impl Lang {
+    pub const ALL: [Lang; 3] = [Lang::French, Lang::English, Lang::Chinese];
+    pub fn name(self) -> &'static str { match self { Lang::French => "français", Lang::English => "anglais", Lang::Chinese => "chinois" } }
+    fn has(self, code: &str) -> bool {
+        match self {
+            Lang::French => matches!(code, "fra" | "fre"),
+            Lang::English => code == "eng",
+            Lang::Chinese => matches!(code, "zho" | "chi" | "zht" | "zhe" | "zhc"),
+        }
+    }
+}
+
+fn list(imdb: &str, path: &Path) -> Result<Vec<Sub>, String> {
     check_imdb(imdb)?;
-    let path = file.as_ref();
     let url = match hash(path) {
         Some((h, size)) => format!("{BASE}/subtitles/movie/{imdb}/videoHash={h}&videoSize={size}.json"),
         None => format!("{BASE}/subtitles/movie/{imdb}.json"),
@@ -182,31 +198,173 @@ pub fn candidates(imdb: &str, file: impl AsRef<Path>) -> Result<Vec<Sub>, String
     let d: Value = serde_json::from_slice(&bytes).map_err(|_| "Réponse de sous-titres illisible".to_string())?;
     let mut subs = vec![];
     for v in d["subtitles"].as_array().into_iter().flatten() {
-        let lang = text(v, "lang").to_lowercase();
-        if !matches!(lang.as_str(), "fra" | "fre") { continue }
         let (id, url) = (text(v, "id"), text(v, "url"));
         if id.is_empty() || url.is_empty() { continue }
         let m = text(v, "m");
         subs.push(Sub {
-            id, url, lang, release: text(v, "movieReleaseName"), file: text(v, "subtitleFileName"),
+            id, url, lang: text(v, "lang").to_lowercase(), release: text(v, "movieReleaseName"), file: text(v, "subtitleFileName"),
             group: text(v, "releaseGroup"), exact: !m.is_empty() && m != "i",
         });
     }
-    Ok(rank(path, subs))
+    Ok(subs)
 }
 
-/// Fichier déjà téléchargé pour ce film, le plus récent.
-pub fn cached(imdb: &str) -> Option<PathBuf> {
-    if !valid_imdb(imdb) { return None }
-    let prefix = format!("{imdb}-");
-    let mut best: Option<(SystemTime, PathBuf)> = None;
-    for e in std::fs::read_dir(DATA.join("sous-titres")).ok()?.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        if !name.starts_with(&prefix) || !name.ends_with(".srt") || !e.path().is_file() { continue }
-        let at = e.metadata().ok().and_then(|m| m.modified().ok()).unwrap_or(UNIX_EPOCH);
-        if best.as_ref().map_or(true, |(t, _)| &at > t) { best = Some((at, e.path())) }
+// ---------- synchronisation ----------
+/// Part des répliques qui commencent, à `tol` près, en même temps qu'une réplique de référence.
+fn share(cues: &[f64], refs: &[f64], shift: f64, tol: f64) -> f64 {
+    let n = cues.iter().filter(|c| {
+        let i = refs.partition_point(|r| *r < *c + shift - tol);
+        refs.get(i).is_some_and(|r| *r <= *c + shift + tol)
+    }).count();
+    n as f64 / cues.len().max(1) as f64
+}
+
+/// Décalage constant à appliquer et qualité, si les deux pistes suivent le même montage du début à la fin.
+fn sync(cues: &[f64], refs: &[f64]) -> Option<(f64, f64)> {
+    if cues.len() < 60 || refs.len() < 100 { return None }
+    let mut tries: Vec<(f64, f64)> = (-600..=600).map(|i| i as f64 / 10.0).map(|s| (share(cues, refs, s, 0.2), s)).collect();
+    tries.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.abs().total_cmp(&b.1.abs())));
+    let (coarse, chance) = (tries[0].1, tries[tries.len() / 2].0);
+    // affine le décalage sur l'écart médian des répliques qui se répondent
+    let mut gaps: Vec<f64> = cues.iter().filter_map(|c| {
+        let i = refs.partition_point(|r| *r < c + coarse);
+        [i.checked_sub(1), Some(i)].into_iter().flatten().filter_map(|i| refs.get(i)).map(|r| r - c)
+            .filter(|g| (g - coarse).abs() <= 0.3).min_by(|a, b| (a - coarse).abs().total_cmp(&(b - coarse).abs()))
+    }).collect();
+    if gaps.is_empty() { return None }
+    gaps.sort_by(f64::total_cmp);
+    let shift = gaps[gaps.len() / 2];
+    let worst = cues.chunks(cues.len().div_ceil(4)).map(|c| share(c, refs, shift, 0.3)).fold(1.0, f64::min);
+    (worst >= MATCH && worst >= chance + 0.25).then_some((if shift.abs() < 0.15 { 0.0 } else { shift }, worst))
+}
+
+fn clock(t: f64) -> String {
+    let ms = (t.max(0.0) * 1000.0).round() as u64;
+    format!("{:02}:{:02}:{:02},{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
+}
+fn span(line: &str) -> Option<(f64, f64)> {
+    let (a, b) = line.split_once("-->")?;
+    Some((timestamp(a.trim())?, timestamp(b.split_whitespace().next()?)?))
+}
+fn starts(text: &str) -> Vec<f64> {
+    let mut v: Vec<f64> = text.lines().filter_map(span).map(|s| s.0).collect();
+    v.sort_by(f64::total_cmp);
+    v
+}
+fn shifted(text: &str, by: f64) -> String {
+    if by == 0.0 { return text.into() }
+    text.lines().map(|l| span(l).map_or_else(|| l.to_string(), |(a, b)| format!("{} --> {}", clock(a + by), clock(b + by))) + "\n").collect()
+}
+
+// ---------- recherche ----------
+#[derive(Clone, Debug)]
+pub struct Found {
+    sub: Sub,
+    text: String,
+    /// Calage vérifié sur ce fichier précis.
+    pub sure: bool,
+    score: f64,
+}
+
+fn read(sub: &Sub) -> Option<String> {
+    let bytes = fetch(&sub.url, MAX_BYTES).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    srt_end(&text)?;
+    Some(text.trim_start_matches('\u{feff}').to_string())
+}
+/// Quatre téléchargements à la fois.
+fn read_all(subs: Vec<Sub>) -> Vec<(Sub, String)> {
+    let mut out = vec![];
+    for four in subs.chunks(4) {
+        std::thread::scope(|s| {
+            let jobs: Vec<_> = four.iter().map(|x| s.spawn(move || read(x).map(|t| (x.clone(), t)))).collect();
+            out.extend(jobs.into_iter().filter_map(|j| j.join().ok().flatten()));
+        });
     }
-    best.map(|(_, p)| p)
+    out
+}
+
+fn judge(sub: Sub, text: String, refs: &[Vec<f64>], duration: f64) -> Option<Found> {
+    if !duration_ok(duration, srt_end(&text)?, sub.exact) { return None }
+    let cues = starts(&text);
+    let best = refs.iter().filter_map(|r| sync(&cues, r)).max_by(|a, b| a.1.total_cmp(&b.1));
+    Some(match best {
+        Some((shift, score)) => Found { text: shifted(&text, shift), sure: true, score: score + sub.exact as u8 as f64, sub },
+        None => Found { text, sure: sub.exact && refs.is_empty(), score: 0.5, sub },
+    })
+}
+
+/// Sous-titres de cette langue, les garantis d'abord ; ceux déjà gardés pour ce fichier sont écartés.
+pub fn search(imdb: &str, file: &Path, lang: Lang, duration: f64) -> Result<Vec<Found>, String> {
+    let all = list(imdb, file)?;
+    let have: HashSet<String> = cached(imdb, file).into_iter().map(|k| k.id).collect();
+    let mut seen = HashSet::new();
+    let mine: Vec<Sub> = all.iter().filter(|s| lang.has(&s.lang) && !have.contains(&clean(&s.id)) && seen.insert(s.url.clone())).cloned().collect();
+    if mine.is_empty() { return Ok(vec![]) }
+    let mut refs = crate::mkv::subtitle_times(file).unwrap_or_default();
+    refs.retain(|r| r.len() >= 100);
+    refs.truncate(4);
+    if refs.is_empty() {
+        // sans piste intégrée : un sous-titre à la bonne empreinte, dans n'importe quelle langue, sert d'étalon
+        let exact: Vec<Sub> = all.iter().filter(|s| s.exact).take(3).cloned().collect();
+        refs = read_all(exact).iter().map(|(_, t)| starts(t)).collect();
+    }
+    let mut out: Vec<Found> = vec![];
+    for four in rank(file, mine).chunks(4) {
+        out.extend(read_all(four.to_vec()).into_iter().filter_map(|(s, t)| judge(s, t, &refs, duration)));
+        if out.iter().filter(|f| f.sure).count() >= 3 { break } // assez de choix : inutile de faire attendre
+    }
+    out.sort_by(|a, b| b.sure.cmp(&a.sure).then(b.score.total_cmp(&a.score)));
+    Ok(out)
+}
+
+// ---------- fichiers gardés ----------
+fn clean(id: &str) -> String { id.chars().filter(|c| c.is_ascii_alphanumeric()).collect() }
+fn mark(file: &Path) -> String { hash(file).map_or("0".into(), |h| h.0[..8].to_string()) }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Kept { pub path: PathBuf, id: String }
+
+/// Déjà téléchargés pour ce fichier, du plus ancien au plus récent. `imdb-id.srt` : ancien nom, toujours en français.
+pub fn cached(imdb: &str, file: &Path) -> Vec<Kept> { cached_in(&DATA.join("sous-titres"), imdb, &mark(file)) }
+fn cached_in(dir: &Path, imdb: &str, mark: &str) -> Vec<Kept> {
+    if !valid_imdb(imdb) { return vec![] }
+    let mut v: Vec<(SystemTime, Kept)> = std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| {
+        let name = e.file_name().to_string_lossy().to_string();
+        let rest = name.strip_prefix(&format!("{imdb}-"))?.strip_suffix(".srt")?;
+        let id = match rest.split_once('-') {
+            Some((m, end)) => { if m != mark { return None } end.split('.').next()?.to_string() }
+            None => format!("ancien{rest}"),
+        };
+        Some((e.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH), Kept { path: e.path(), id }))
+    }).collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v.into_iter().map(|k| k.1).collect()
+}
+/// Redevient le plus récent : c'est lui qui sera repris la prochaine fois.
+pub fn touch(path: &Path) { if let Ok(f) = File::options().write(true).open(path) { let _ = f.set_modified(SystemTime::now()); } }
+
+pub fn is_downloaded(path: &str) -> bool { Path::new(path).starts_with(DATA.join("sous-titres")) }
+/// (nom, code de langue, garanti ou non) d'après le nom du fichier gardé.
+pub fn describe(path: &str) -> (&'static str, &'static str, bool) {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or("");
+    let mut p = name.trim_end_matches(".srt").rsplit('.');
+    let (name, code) = match p.next().unwrap_or("") {
+        "eng" => ("Anglais", "en"), "zht" => ("Chinois traditionnel", "zh"), "zhe" => ("Chinois bilingue", "zh"),
+        "zhc" => ("Chinois cantonais", "zh"), "zho" | "chi" => ("Chinois simplifié", "zh"), _ => ("Français", "fr"),
+    };
+    (name, code, p.next() != Some("nc"))
+}
+
+pub fn save(f: &Found, imdb: &str, file: &Path) -> Result<PathBuf, String> {
+    let fail = |_| "Impossible d'enregistrer les sous-titres".to_string();
+    let dir = DATA.join("sous-titres");
+    let path = dir.join(format!("{imdb}-{}-{}.{}.{}.srt", mark(file), clean(&f.sub.id), if f.sure { "ok" } else { "nc" }, clean(&f.sub.lang)));
+    std::fs::create_dir_all(&dir).map_err(fail)?;
+    let tmp = path.with_extension("part");
+    std::fs::write(&tmp, &f.text).map_err(fail)?;
+    std::fs::rename(&tmp, &path).map_err(fail)?;
+    Ok(path)
 }
 
 fn timestamp(s: &str) -> Option<f64> {
@@ -229,38 +387,8 @@ fn srt_end(text: &str) -> Option<f64> {
     }).reduce(f64::max)
 }
 
-/// Où le sous-titre est gardé.
-pub fn path_of(sub: &Sub, imdb: &str) -> PathBuf {
-    let id: String = sub.id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    DATA.join("sous-titres").join(format!("{imdb}-{id}.srt"))
-}
-
 fn duration_ok(duration: f64, last: f64, exact: bool) -> bool {
     exact || !(duration > 0.0) || !(last > duration + 60.0 || last < duration * 0.7)
-}
-
-pub fn download(sub: &Sub, imdb: &str, duration: f64) -> Result<PathBuf, String> {
-    check_imdb(imdb)?;
-    let id: String = sub.id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    if id.is_empty() { return Err("Identifiant de sous-titre invalide".into()) }
-    check_url(&sub.url)?;
-    let dir = DATA.join("sous-titres");
-    let path = path_of(sub, imdb);
-    if path.is_file() {
-        // redevient le plus récent : c'est lui qui sera repris la prochaine fois
-        if let Ok(f) = File::options().write(true).open(&path) { let _ = f.set_modified(SystemTime::now()); }
-        return Ok(path)
-    }
-    let bytes = fetch(&sub.url, MAX_BYTES)?;
-    let text = std::str::from_utf8(&bytes).map_err(|_| "Sous-titres illisibles".to_string())?;
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let last = srt_end(text).ok_or("Ce fichier n'est pas un sous-titre SRT valide")?;
-    if !duration_ok(duration, last, sub.exact) { return Err("La durée des sous-titres ne correspond pas au film".into()) }
-    std::fs::create_dir_all(&dir).map_err(|_| "Impossible d'enregistrer les sous-titres".to_string())?;
-    let tmp = path.with_extension("part");
-    std::fs::write(&tmp, &bytes).map_err(|_| "Impossible d'enregistrer les sous-titres".to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|_| "Impossible d'enregistrer les sous-titres".to_string())?;
-    Ok(path)
 }
 
 #[cfg(test)]
@@ -297,8 +425,8 @@ mod tests {
         let bad = sub("3", "Completely Different 720p WEBRip", "other.srt", "NOPE", false);
         let r = rank(file, vec![bad, good, exact]);
         assert_eq!(r.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["1", "2", "3"]);
-        let many: Vec<Sub> = (0..12).map(|i| sub(&i.to_string(), "The Godfather 1080p BluRay", "x.srt", "GRP", false)).collect();
-        assert_eq!(rank(file, many).len(), 8);
+        let many: Vec<Sub> = (0..20).map(|i| sub(&i.to_string(), "The Godfather 1080p BluRay", "x.srt", "GRP", false)).collect();
+        assert_eq!(rank(file, many).len(), MAX_RESULTS);
     }
 
     #[test]
@@ -323,17 +451,67 @@ mod tests {
         let bad = sub("29404", "x", "x.srt", "", false);
         let mut bad = bad;
         bad.url = "https://evil.example/x.srt".into();
-        assert!(download(&bad, "tt0111161", 0.0).is_err());
-        assert!(candidates("t", Path::new("film.mkv")).is_err());
+        assert!(read(&bad).is_none());
+        assert!(list("t", Path::new("film.mkv")).is_err());
+    }
+
+    /// Instants irréguliers mais toujours les mêmes, comme ceux d'un vrai film.
+    fn film(n: usize, seed: u64) -> Vec<f64> {
+        let (mut x, mut t) = (seed, 40.0);
+        (0..n).map(|_| { x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); t += 1.5 + (x >> 40) as f64 / 16_777_216.0 * 7.0; t }).collect()
+    }
+
+    #[test]
+    fn synchronisation() {
+        let refs = film(1200, 1);
+        // autre traduction : une réplique sur cinq coupée ailleurs, le tout 12,4 s trop tôt
+        let mut other: Vec<f64> = refs.iter().enumerate().map(|(i, t)| t - 12.4 + if i % 5 == 0 { 0.9 } else { 0.05 }).collect();
+        let (shift, score) = sync(&other, &refs).unwrap();
+        assert!((shift - 12.35).abs() < 0.06 && score > 0.7, "{shift} {score}");
+        assert_eq!(sync(&refs, &refs), Some((0.0, 1.0)));
+        // version longue : scène ajoutée au milieu
+        for t in &mut other[600..] { *t += 45.0 }
+        assert_eq!(sync(&other, &refs), None);
+        // autre vitesse (25 images par seconde) et autre film
+        assert_eq!(sync(&refs.iter().map(|t| t * 0.959).collect::<Vec<_>>(), &refs), None);
+        assert_eq!(sync(&film(1200, 9), &refs), None);
+        assert_eq!(sync(&refs[..20], &refs), None);
+        assert_eq!(shifted("1\n00:00:01,000 --> 00:00:02,500\nA --> B\n", 3661.25), "1\n01:01:02,250 --> 01:01:03,750\nA --> B\n");
+    }
+
+    #[test]
+    fn fichiers_gardes() {
+        let dir = tmp("dossier");
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["tt1-55.srt", "tt1-aaaaaaaa-77.ok.zht.srt", "tt1-bbbbbbbb-78.ok.eng.srt", "tt12-3.srt", "tt1-aaaaaaaa-79.nc.part"] { std::fs::write(dir.join(n), "x").unwrap() }
+        let mut ids: Vec<String> = cached_in(&dir, "tt1", "aaaaaaaa").into_iter().map(|k| k.id).collect();
+        ids.sort();
+        assert_eq!(ids, ["77", "ancien55"]);
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(describe("C:\\x\\tt1-aaaaaaaa-77.ok.zht.srt"), ("Chinois traditionnel", "zh", true));
+        assert_eq!(describe("/x/tt1-aaaaaaaa-77.nc.eng.srt"), ("Anglais", "en", false));
+        assert_eq!(describe("/x/tt1-55.srt"), ("Français", "fr", true));
+    }
+
+    /// Vrai film, vrai serveur : `CINE_FILM=film.mkv CINE_IMDB=tt… cargo test -- --ignored vrai_film`
+    #[test]
+    #[ignore]
+    fn vrai_film() {
+        let (file, imdb) = (PathBuf::from(std::env::var("CINE_FILM").unwrap()), std::env::var("CINE_IMDB").unwrap());
+        println!("pistes intégrées : {:?}", crate::mkv::subtitle_times(&file).map(|v| v.iter().map(Vec::len).collect::<Vec<_>>()));
+        for l in Lang::ALL {
+            let t = std::time::Instant::now();
+            let v = search(&imdb, &file, l, 0.0).unwrap();
+            println!("{} : {} garantis sur {} en {:.1} s", l.name(), v.iter().filter(|f| f.sure).count(), v.len(), t.elapsed().as_secs_f64());
+            for f in v { println!("   {} {:.2} {} {}", f.sure, f.score, f.sub.lang, f.sub.release) }
+        }
     }
 
     #[test]
     #[ignore]
     fn reseau_opensubtitles() {
-        let list = candidates("tt0111161", Path::new("The.Shawshank.Redemption.1994.1080p.BluRay.x264.mkv")).unwrap();
-        assert!(!list.is_empty());
-        assert!(list.iter().all(|s| matches!(s.lang.as_str(), "fra" | "fre")));
-        let p = download(&list[0], "tt0111161", 0.0).unwrap();
-        assert!(p.is_file());
+        let v = search("tt0111161", Path::new("The.Shawshank.Redemption.1994.1080p.BluRay.x264.mkv"), Lang::French, 0.0).unwrap();
+        assert!(!v.is_empty() && v.iter().all(|f| Lang::French.has(&f.sub.lang)));
+        assert!(v.iter().all(|f| !f.sure), "sans fichier réel, rien ne peut être garanti");
     }
 }

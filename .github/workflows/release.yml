@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev libasound2-dev pkg-config ffmpeg
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo test --locked
       - run: cargo build --release --locked
@@ -45,7 +45,7 @@ jobs:
         with: { name: essais, path: /tmp/essais }
       - run: |
           chmod -R a+rX /tmp/essais && chmod a+x /tmp/essais/tests
-          dnf install -y sudo xorg-x11-server-Xvfb mesa-dri-drivers mesa-libGL mesa-libEGL libxkbcommon libxkbcommon-x11 libX11 libXcursor libXi libXrandr procps-ng curl
+          dnf install -y sudo xorg-x11-server-Xvfb mesa-dri-drivers mesa-libGL mesa-libEGL libxkbcommon libxkbcommon-x11 libX11 libXcursor libXi libXrandr procps-ng curl alsa-lib
           useradd -m bat && echo 'bat ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/bat
           for f in 'Movies/Alien (1979)/Alien.1979.1080p.mkv' 'Films_Organises/Amélie (2001).mkv' 'Other/prive.mkv'; do
             mkdir -p "/run/media/bat/DISQUE/$(dirname "$f")"; truncate -s 700M "/run/media/bat/DISQUE/$f"
@@ -83,7 +83,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with: { name: essais, path: essais }
       - run: |
-          sudo apt-get update && sudo apt-get install -y flatpak xvfb dbus-x11
+          sudo apt-get update && sudo apt-get install -y flatpak xvfb dbus-x11 libasound2t64
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           sudo flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           sudo flatpak install -y --noninteractive flathub io.mpv.Mpv

@@ -24,6 +24,7 @@ else
   curl -fL --retry 3 --progress-bar -o "$tmp/cine-salon" "https://github.com/Paquereauman/cine-salon/releases/latest/download/cine-salon-linux"
 fi
 chmod 0755 "$tmp/cine-salon"
+if ! ldconfig -p | grep -q 'libasound\.so\.2'; then sudo dnf install -y alsa-lib; fi   # sons des menus
 "$tmp/cine-salon" --version >/dev/null   # un fichier abîmé n'est pas installé
 install -m 0755 "$tmp/cine-salon" "$app_bin.new"
 mv -f "$app_bin.new" "$app_bin"          # fonctionne même si Ciné Salon est ouvert

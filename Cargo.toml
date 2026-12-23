@@ -17,6 +17,7 @@ unicode-normalization = "0.1"
 notify = "9"
 qrcode = { version = "0.15", default-features = false }
 tiny_http = "0.12"
+cpal = "0.18"
 if-addrs = "0.16"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 

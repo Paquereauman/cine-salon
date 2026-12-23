@@ -39,13 +39,16 @@ pub struct Config {
     /// "lien" = l'original reste en place ; "deplacer" = le fichier change de dossier
     pub tidy_mode: String,
     pub tidy_auto: bool,
+    /// Petits sons quand on se déplace, musique d'ambiance dans les menus
+    pub sound_ui: bool,
+    pub sound_ambient: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Config {
             folders: vec![], find_folders: true, port: 8790, audio: "fr".into(), volume: 80, sub_scale: 1.0, sub_style: 0, fullscreen: true, subs_online: true,
-            lan_ip: String::new(), tmdb_key: String::new(), remote_token: String::new(), tidy_mode: "lien".into(), tidy_auto: false,
+            lan_ip: String::new(), tmdb_key: String::new(), remote_token: String::new(), tidy_mode: "lien".into(), tidy_auto: false, sound_ui: true, sound_ambient: true,
         }
     }
 }

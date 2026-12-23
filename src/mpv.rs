@@ -106,7 +106,7 @@ impl Mpv {
         let limit = Instant::now() + Duration::from_secs(5);
         let code = loop {
             match self.child.try_wait() {
-                Ok(Some(s)) => break s.code(),
+                Ok(Some(s)) => break s.code().or(Some(-1)), // -1 : tué par un signal, donc planté
                 Ok(None) if Instant::now() < limit => std::thread::sleep(Duration::from_millis(30)),
                 _ => { let _ = self.child.kill(); let _ = self.child.wait(); break None }
             }

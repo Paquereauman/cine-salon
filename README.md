@@ -84,4 +84,5 @@ Dans **Réglages > Clé TMDB**, collez une clé API TMDB gratuite. Elle permet d
 
 - **Fiches et affiches** : le titre et l'année du film (Cinemeta, et TMDB si tu mets une clé).
 - **Photos des réalisateurs** : leur nom (DuckDuckGo, puis IMDb et Wikimedia).
-- **Sous-titres manquants** : l'identifiant IMDb, l'empreinte et la taille du fichier (OpenSubtitles via Stremio). À couper dans Réglages, « Chercher les sous-titres manquants ».
+- **Sous-titres en ligne** (français, anglais, chinois) : l'identifiant IMDb, l'empreinte et la taille du fichier (OpenSubtitles via Stremio). Un sous-titre n'est annoncé « synchronisé » que si ses répliques tombent en même temps que celles d'une piste intégrée au film, ou d'un sous-titre fait pour ce fichier exact. La recherche automatique en français se coupe dans Réglages, « Chercher les sous-titres manquants ».
+- **Sons** : ceux de la navigation et l'ambiance des menus se coupent dans Réglages.

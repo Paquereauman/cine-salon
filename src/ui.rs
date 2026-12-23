@@ -4,6 +4,7 @@ use crate::images::Images;
 use crate::library::{Catalog, Film};
 use crate::names::fold;
 use crate::paint::*;
+use crate::sound::{self, Fx};
 use crate::store::{self, Config};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Context, Event, Key, Pos2, Rect, ViewportCommand};
 use std::collections::HashMap;
@@ -263,7 +264,21 @@ impl App {
         }
     }
 
+    /// Où l'on est : sert à savoir si une touche a vraiment fait bouger quelque chose.
+    fn place(&self) -> (usize, Option<usize>, u64) { (self.stack.len(), self.tab(), self.view().focus) }
+
     pub fn press(&mut self, a: &str, n: f64, ctx: &Context) {
+        let was = self.place();
+        self.act(a, n, ctx);
+        match a {
+            "ok" | "menu" | "playpause" | "subs" | "audio" => sound::play(Fx::Ok),
+            "back" => sound::play(Fx::Back),
+            _ if self.place() != was => sound::play(Fx::Move),
+            _ => {}
+        }
+    }
+
+    fn act(&mut self, a: &str, n: f64, ctx: &Context) {
         self.mouse = Instant::now() - Duration::from_secs(60);
         ctx.request_repaint();
         match a {
@@ -428,7 +443,7 @@ impl App {
     fn under(&self, p: Pos2) -> Option<&Item> { self.items.iter().rev().find(|i| i.rect.contains(p)) }
     fn hover(&mut self, p: Pos2) {
         let Some((k, fixed)) = self.under(p).map(|i| (i.key, i.fixed)) else { return };
-        if !fixed && self.view().focus != k { self.view_mut().focus = k; self.since = Instant::now(); }
+        if !fixed && self.view().focus != k { self.view_mut().focus = k; self.since = Instant::now(); sound::play(Fx::Move) }
     }
     fn click(&mut self, p: Pos2) {
         self.mouse = Instant::now();
@@ -438,6 +453,7 @@ impl App {
         }
         let Some((k, act)) = self.under(p).map(|i| (i.key, i.act.clone())) else { return };
         self.view_mut().focus = k;
+        sound::play(Fx::Ok);
         act(self);
     }
 
@@ -563,6 +579,7 @@ impl App {
 impl eframe::App for App {
     /// Appelé même si la fenêtre est cachée derrière le film.
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.core.focused.store(ctx.input(|i| i.focused) || (cfg!(debug_assertions) && std::env::var_os("CINE_SCRIPT").is_some()), Ordering::Relaxed);
         while let Ok(m) = self.rx.try_recv() { self.message(m, ctx) }
         if crate::update::state() == crate::update::State::Ready && !self.core.player().active() {
             crate::update::ask_restart();
@@ -577,7 +594,6 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.core.focused.store(ctx.input(|i| i.focused) || (cfg!(debug_assertions) && std::env::var_os("CINE_SCRIPT").is_some()), Ordering::Relaxed);
         // L'écran fait toujours 1080 de haut (ou 1720 de large) : même mise en page sur une télé 4K et un portable.
         let real = ctx.viewport_rect().size() * ctx.pixels_per_point();
         let scale = (real.y / 1080.0).min(real.x / 1720.0).max(0.3);

@@ -1,11 +1,11 @@
 //! Lecteur : pilote mpv et dessine ses menus. Manette, téléphone, clavier et souris
 //! passent tous par les mêmes actions (« up », « ok », « subs », « volup »…).
 use crate::mpv::{self, Mpv};
-use crate::subs::{self, Sub};
+use crate::subs::{self, Found, Lang};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -68,8 +68,7 @@ enum Msg {
     Play(Box<Request>),
     Act(String, f64, &'static str),
     Event(u64, Value),
-    Subs(u64, Result<Vec<Sub>, String>),
-    SubFile(u64, Result<(PathBuf, bool), String>),
+    Subs(u64, Lang, Result<Vec<Found>, String>),
 }
 
 #[derive(Clone)]
@@ -137,7 +136,7 @@ impl Way {
             // sans la carte graphique pour décoder, avec l'affichage le plus simple
             Way::Plain if cfg!(windows) => &["--vo=gpu", "--hwdec=no", "--profile=fast"],
             Way::Plain => &["--vo=gpu,x11", "--hwdec=no", "--profile=fast"],
-            Way::Boxed => &["--profile=fast", "--dither=fruit", "--vo=gpu-next,gpu", "--hwdec=auto-safe"],
+            Way::Boxed => &["--profile=fast", "--dither=fruit", "--vo=gpu-next,gpu,x11", "--hwdec=auto-safe"],
         }
     }
 }
@@ -146,7 +145,10 @@ const FINER: [(&str, &str, &str); 5] = [("scale", "spline36", "bilinear"), ("dsc
     ("sigmoid-upscaling", "yes", "no"), ("deband", "yes", "no")];
 const UNREADABLE: &str = if cfg!(target_os = "linux") { "Ce film ne peut pas être lu : essaie Réglages, Codecs vidéo" } else { "Ce fichier ne peut pas être lu" };
 
-fn arguments(r: &Request, way: Way, cached_sub: Option<&Path>) -> Vec<String> {
+/// `sid` retenu quand la piste choisie est un sous-titre téléchargé : son numéro change d'une fois à l'autre.
+const ONLINE: i64 = 9999;
+
+fn arguments(r: &Request, way: Way) -> Vec<String> {
     let mut a: Vec<String> = ["--no-config", "--force-window=immediate", "--idle=no", "--keep-open=no", "--osc=no", "--osd-level=0",
         "--osd-bar=no", "--input-default-bindings=no", "--input-vo-keyboard=yes", "--cache=yes",
         "--demuxer-max-bytes=300MiB", "--demuxer-readahead-secs=60", "--sub-auto=fuzzy", "--sub-file-paths=Subs:subs:Sous-titres",
@@ -161,10 +163,9 @@ fn arguments(r: &Request, way: Way, cached_sub: Option<&Path>) -> Vec<String> {
     a.push(format!("--sub-scale={}", r.sub_scale));
     a.push(format!("--title={}", r.title.replace('$', "$$")));
     if r.french { a.push("--alang=fr,fre,fra,fr-FR,vff,vfi".into()) }
-    if let Some(p) = cached_sub { a.push(format!("--sub-file={}", p.to_string_lossy())) }
     if r.start > 0.0 { a.push(format!("--start={}", r.start as i64)) }
     for (name, v) in [("aid", r.aid), ("sid", r.sid)] {
-        if let Some(v) = v { a.push(if v > 0 { format!("--{name}={v}") } else { format!("--{name}=no") }) }
+        if let Some(v) = v.filter(|v| *v != ONLINE) { a.push(if v > 0 { format!("--{name}={v}") } else { format!("--{name}=no") }) }
     }
     a
 }
@@ -173,8 +174,7 @@ fn arguments(r: &Request, way: Way, cached_sub: Option<&Path>) -> Vec<String> {
 fn session(req: &Request, way: Way, round: u64, tx: &Sender<Msg>, rx: &Receiver<Msg>, snap: &Mutex<Option<Snapshot>>,
            report: &impl Fn(Report), changed: &impl Fn(), next: &mut Option<Box<Request>>) -> Report {
     let etx = tx.clone();
-    let cached = subs::cached(&req.id);
-    let mpv = match Mpv::start(way == Way::Boxed, &arguments(req, way, cached.as_deref()), &req.file, &WATCHED, move |e| { let _ = etx.send(Msg::Event(round, e)); }) {
+    let mpv = match Mpv::start(way == Way::Boxed, &arguments(req, way), &req.file, &WATCHED, move |e| { let _ = etx.send(Msg::Event(round, e)); }) {
         Ok(m) => m,
         Err(e) => return Report { id: req.id.clone(), pos: req.start, volume: req.volume, sub_scale: req.sub_scale, sub_style: req.sub_style,
             done: true, error: Some(e), ..Default::default() },
@@ -183,8 +183,8 @@ fn session(req: &Request, way: Way, round: u64, tx: &Sender<Msg>, rx: &Receiver<
     let mut s = Session {
         mpv, props: HashMap::new(), title: req.title.clone(), menu: vec![], show: now + Duration::from_secs(5), vol: now, quit: now, toast: None,
         pad: true, style: req.sub_style, aspect: 0, zones: vec![], width: 1280.0, buf: String::new(), sent: String::new(), mouse: None, pos: req.start, sub_pos: 100.0,
-        tx: tx.clone(), round, imdb: req.id.clone(), file: req.file.clone(), subs_online: req.subs_online, subs_cached: cached.is_some(),
-        subs_auto_checked: false, subs_searching: false, subs_downloading: false, subs_candidates: None, subs_next: 0, subs_found: false,
+        tx: tx.clone(), round, imdb: req.id.clone(), file: req.file.clone(), subs_online: req.subs_online,
+        sid: req.sid, subs_searching: None, subs_found: HashMap::new(),
     };
     for (key, action) in KEYS {
         let repeat = if matches!(*action, "up" | "down" | "left" | "right" | "volup" | "voldown" | "subup" | "subdown") { "repeatable " } else { "" };
@@ -206,35 +206,20 @@ fn session(req: &Request, way: Way, round: u64, tx: &Sender<Msg>, rx: &Receiver<
             Ok(Msg::Act(a, _, name)) if a == "capture" => {
                 s.mpv.call(json!(["screenshot-to-file", format!("{}/{name}.png", std::env::var("CINE_CAPTURES").unwrap()), "window"]));
             }
+            #[cfg(test)]
+            Ok(Msg::Act(a, n, _)) if a == "chercher" => s.online(Lang::ALL[n as usize]),
             Ok(Msg::Act(a, n, from)) => { s.pad = from != "clavier"; s.act(&a, n) }
-            Ok(Msg::Subs(r, res)) if r == round => {
-                s.subs_searching = false;
-                // celui déjà gardé pour ce film vient d'être refusé : ne pas le reproposer
-                let known = subs::cached(&s.imdb).filter(|_| s.subs_cached);
-                let res = res.map(|mut l| { l.retain(|c| known.as_deref() != Some(subs::path_of(c, &s.imdb).as_path())); l });
+            Ok(Msg::Subs(r, lang, res)) if r == round => {
+                s.subs_searching = None;
                 match res {
-                    Ok(list) if !list.is_empty() => { s.subs_candidates = Some(list); s.subs_next = 0; s.try_next(); }
-                    _ => { s.subs_candidates = Some(vec![]); s.subs_next = 0; s.say("Pas de sous-titres français trouvés", 3.0); }
-                }
-            }
-            Ok(Msg::SubFile(r, res)) if r == round => {
-                s.subs_downloading = false;
-                match res {
-                    Ok((path, exact)) => {
-                        let added = s.mpv.call(json!(["sub-add", path.to_string_lossy().to_string(), "select", "Français (en ligne)", "fre"])).is_some();
-                        if added {
-                            s.subs_found = true;
-                            s.say(if exact { "Sous-titres français trouvés, ils correspondent exactement à ton fichier" } else { "Sous-titres français trouvés" }, 3.0);
-                        } else if !s.try_next() { s.say("Pas de sous-titres français trouvés", 3.0) }
-                    }
-                    Err(_) => if !s.try_next() { s.say("Pas de sous-titres français trouvés", 3.0) },
+                    Ok(list) => { s.subs_found.insert(lang, list); s.next_found(lang, false) }
+                    Err(e) => s.say(e, 4.0),
                 }
             }
             Ok(Msg::Event(r, e)) if r == round => match e["event"].as_str().unwrap_or("") {
                 "property-change" => {
                     let name = e["name"].as_str().unwrap_or("");
                     draw = s.property(name, &e["data"]);
-                    if name == "track-list" && !s.subs_auto_checked { s.auto_sub_search(); }
                 }
                 "client-message" if cfg!(test) => {} // la souris de la personne devant l'écran ne doit pas fausser un essai
                 "client-message" if e["args"][0] == "cine" => { s.pad = false; s.act(e["args"][1].as_str().unwrap_or(""), 0.0) }
@@ -243,6 +228,7 @@ fn session(req: &Request, way: Way, round: u64, tx: &Sender<Msg>, rx: &Receiver<
                     Some("error") => error = Some("Ce fichier ne peut pas être lu".to_string()),
                     _ => {}
                 },
+                "file-loaded" => s.loaded(),
                 "gone" => break,
                 _ => draw = false,
             },
@@ -291,8 +277,10 @@ fn session(req: &Request, way: Way, round: u64, tx: &Sender<Msg>, rx: &Receiver<
         }
     }
     if eof && s.no_picture() { (eof, error) = (false, Some("Aucune image".to_string())) }
-    let r = Report { done: true, eof, error, ..s.report(&req.id) };
-    s.mpv.finish();
+    let mut r = Report { done: true, eof, error, ..s.report(&req.id) };
+    // Affichage refusé ou pilote en panne : mpv s'arrête sans événement, seul son code de sortie le dit.
+    let code = s.mpv.finish();
+    if !r.eof && r.error.is_none() && code.is_some_and(|c| c != 0) { r.error = Some("Le lecteur s'est arrêté".into()) }
     r
 }
 
@@ -309,7 +297,7 @@ enum Menu { Main, Subs, Audio, Chapters, Image }
 #[derive(Clone, Copy)]
 enum Knob { SubSize, SubDelay, SubPos, SubStyle, Volume, AudioDelay, Voice, Speed, Aspect, Fill, Light }
 #[derive(Clone)]
-enum Do { Go(Menu), Turn(Knob), Track(&'static str, i64), Chapter(usize), Restart, Quit, Online, Nothing }
+enum Do { Go(Menu), Turn(Knob), Track(&'static str, i64), Chapter(usize), Restart, Quit, Online(Lang), Nothing }
 struct Item { label: String, value: Option<String>, on: bool, sep: bool, act: Do }
 #[derive(Clone, Copy)]
 enum Zone { Bar, Act(&'static str), Row(usize) }
@@ -354,7 +342,19 @@ fn language(code: &str) -> Option<&'static str> {
     })
 }
 
+/// D'où vient un sous-titre : dans le film, dans un fichier posé à côté, ou téléchargé par Ciné Salon.
+fn origin(t: &Value) -> &'static str {
+    match t["external-filename"].as_str() {
+        Some(p) if subs::is_downloaded(p) => if subs::describe(p).2 { "téléchargé" } else { "non garanti" },
+        _ if t["external"] == true => "fichier",
+        _ => "intégré",
+    }
+}
+fn downloaded(t: &Value) -> bool { t["external-filename"].as_str().is_some_and(subs::is_downloaded) }
+fn full_name(t: &Value) -> String { format!("{} · {}", track_name(t), origin(t)) }
+
 fn track_name(t: &Value) -> String {
+    if let Some(p) = t["external-filename"].as_str().filter(|p| subs::is_downloaded(p)) { return subs::describe(p).0.into() }
     let text = |k: &str| t[k].as_str().filter(|s| !s.is_empty()).map(String::from);
     let lang = text("lang").filter(|l| l != "und").map(|l| language(&l).map_or(l, String::from));
     // Pour un fichier à côté du film, le « titre » n'est qu'un bout de nom de fichier.
@@ -373,7 +373,6 @@ fn track_name(t: &Value) -> String {
         }
     } else {
         if t["forced"] == true && !title.unwrap_or_default().to_lowercase().contains("forc") { bits.push("forcés".into()) }
-        if t["external"] == true { bits.push("fichier".into()) }
         if is_image(t) { bits.push("image".into()) }
     }
     bits.join(" · ")
@@ -405,13 +404,10 @@ struct Session {
     imdb: String,
     file: String,
     subs_online: bool,
-    subs_cached: bool,
-    subs_auto_checked: bool,
-    subs_searching: bool,
-    subs_downloading: bool,
-    subs_candidates: Option<Vec<Sub>>,
-    subs_next: usize,
-    subs_found: bool,
+    sid: Option<i64>,
+    subs_searching: Option<Lang>,
+    /// Résultats pas encore essayés, garantis d'abord.
+    subs_found: HashMap<Lang, Vec<Found>>,
 }
 
 impl Session {
@@ -462,7 +458,7 @@ impl Session {
     }
 
     fn snapshot(&self, id: &str) -> Snapshot {
-        let list = |kind: &str| self.tracks(kind).iter().map(|t| Track { id: t["id"].as_i64().unwrap_or(0), name: track_name(t), on: t["selected"] == true }).collect();
+        let list = |kind: &str| self.tracks(kind).iter().map(|t| Track { id: t["id"].as_i64().unwrap_or(0), name: if kind == "sub" { full_name(t) } else { track_name(t) }, on: t["selected"] == true }).collect();
         Snapshot {
             id: id.into(), title: self.title.clone(), pos: self.pos as i64, duration: self.num("duration", 0.0) as i64, pause: self.yes("pause"),
             volume: self.num("volume", 0.0).round() as i64, mute: self.yes("mute"), sub_scale: (self.num("sub-scale", 1.0) * 100.0).round() as i64,
@@ -474,9 +470,10 @@ impl Session {
     fn report(&self, id: &str) -> Report {
         // La liste des pistes dit laquelle joue vraiment ; « aid » peut valoir « auto ».
         let chosen = |kind: &str| self.tracks(kind).iter().find(|t| t["selected"] == true).and_then(|t| t["id"].as_i64());
+        let sub = self.current_sub().filter(downloaded).map(|_| ONLINE).or_else(|| chosen("sub"));
         Report {
             id: id.into(), pos: self.pos, duration: self.num("duration", 0.0), aid: chosen("audio"),
-            sid: if self.subs_on() { chosen("sub").or((!self.tracks("sub").is_empty()).then_some(0)) } else { Some(0) }, volume: self.num("volume", 80.0).round() as i64,
+            sid: if self.subs_on() { sub.or((!self.tracks("sub").is_empty()).then_some(0)) } else { Some(0) }, volume: self.num("volume", 80.0).round() as i64,
             sub_scale: self.num("sub-scale", 1.0), sub_style: self.style, ..Default::default()
         }
     }
@@ -509,7 +506,11 @@ impl Session {
         self.set("sub-shadow-offset", if boxed { 6.0 } else { 0.0 });
     }
     fn pick(&mut self, prop: &str, id: i64) {
-        if prop == "sid" && id > 0 { self.set("sub-visibility", true) }
+        if prop == "sid" && id > 0 {
+            self.set("sub-visibility", true);
+            // celui-ci sera repris la prochaine fois
+            if let Some(t) = self.tracks("sub").iter().find(|t| t["id"] == id && downloaded(t)) { subs::touch(Path::new(t["external-filename"].as_str().unwrap_or(""))) }
+        }
         self.set(prop, if id > 0 { json!(id) } else { json!("no") });
     }
     fn toggle_subs(&mut self) {
@@ -524,7 +525,7 @@ impl Session {
                 Some(t)
             }
         };
-        self.say(on.map_or("Sous-titres masqués".into(), |t| format!("Sous-titres : {}", track_name(&t))), 1.8);
+        self.say(on.map_or("Sous-titres masqués".into(), |t| format!("Sous-titres : {}", full_name(&t))), 1.8);
     }
     // ---------- sous-titres en ligne ----------
     fn has_french_sub(&self) -> bool {
@@ -534,47 +535,65 @@ impl Session {
         self.tracks("audio").iter().find(|t| t["selected"] == true)
             .and_then(|t| t["lang"].as_str()).and_then(language) == Some("Français")
     }
-    fn tracks_known(&self) -> bool {
-        self.props.get("track-list").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+    fn refresh_tracks(&mut self) {
+        if let Some(v) = self.mpv.call(json!(["get_property", "track-list"])).filter(Value::is_array) { self.props.insert("track-list".into(), v); }
     }
-    fn auto_sub_search(&mut self) {
-        if self.subs_auto_checked || !self.tracks_known() { return }
-        self.subs_auto_checked = true;
-        if self.subs_online && !self.subs_cached && subs::valid_imdb(&self.imdb) && !self.french_audio() && !self.has_french_sub() {
-            self.say("Je cherche des sous-titres français…", 8.0);
-            self.start_search();
+    /// Ajoute un sous-titre téléchargé après toutes les autres pistes, dont les numéros ne bougent donc jamais.
+    fn add_sub(&mut self, path: &Path, select: bool) -> bool {
+        let p = path.to_string_lossy().to_string();
+        let (name, code, _) = subs::describe(&p);
+        self.mpv.call(json!(["sub-add", p, if select { "select" } else { "auto" }, name, code])).is_some()
+    }
+    /// Film ouvert : remet les sous-titres déjà téléchargés, sinon en cherche en français s'il en faut.
+    fn loaded(&mut self) {
+        self.refresh_tracks();
+        let kept = subs::cached(&self.imdb, Path::new(&self.file));
+        let wanted = self.sid == Some(ONLINE) || self.current_sub().is_none() && self.sid.map_or(!self.french_audio(), |s| s > 0);
+        for (i, k) in kept.iter().enumerate() { self.add_sub(&k.path, wanted && i + 1 == kept.len()); }
+        self.refresh_tracks();
+        if self.subs_online && kept.is_empty() && subs::valid_imdb(&self.imdb) && !self.french_audio() && !self.has_french_sub() {
+            self.start_search(Lang::French);
         }
     }
-    fn start_search(&mut self) {
-        if self.subs_searching || self.subs_downloading { return }
-        self.subs_searching = true;
-        self.subs_candidates = None;
-        self.subs_next = 0;
-        let (tx, round, imdb, file) = (self.tx.clone(), self.round, self.imdb.clone(), self.file.clone());
-        std::thread::spawn(move || {
-            let r = subs::candidates(&imdb, Path::new(&file));
-            let _ = tx.send(Msg::Subs(round, r));
-        });
+    fn start_search(&mut self, lang: Lang) {
+        if self.subs_searching.is_some() { return }
+        self.subs_searching = Some(lang);
+        self.say(format!("Je cherche des sous-titres en {} pour cette version du film…", lang.name()), 30.0);
+        let (tx, round, imdb, file, duration) = (self.tx.clone(), self.round, self.imdb.clone(), self.file.clone(), self.num("duration", 0.0));
+        std::thread::spawn(move || { let _ = tx.send(Msg::Subs(round, lang, subs::search(&imdb, Path::new(&file), lang, duration))); });
     }
-    fn try_next(&mut self) -> bool {
-        let Some(sub) = self.subs_candidates.as_ref().and_then(|l| l.get(self.subs_next)).cloned() else { return false };
-        self.subs_next += 1;
-        self.subs_downloading = true;
-        let (tx, round, imdb, duration) = (self.tx.clone(), self.round, self.imdb.clone(), self.num("duration", 0.0));
-        std::thread::spawn(move || {
-            let r = subs::download(&sub, &imdb, duration).map(|p| (p, sub.exact));
-            let _ = tx.send(Msg::SubFile(round, r));
-        });
-        true
-    }
-    fn online(&mut self) {
-        if self.subs_searching || self.subs_downloading { return }
-        if self.subs_candidates.as_ref().is_some_and(|l| self.subs_next < l.len()) {
-            self.try_next();
-            return;
+    /// Charge le résultat suivant. Un sous-titre non garanti ne part que sur demande (`any`).
+    fn next_found(&mut self, lang: Lang, any: bool) {
+        let name = lang.name();
+        loop {
+            let list = self.subs_found.entry(lang).or_default();
+            let Some(first) = list.first() else { return self.say(format!("Pas d'autre sous-titre {name} pour ce film"), 4.0) };
+            if !first.sure && !any { return self.say(format!("Aucun sous-titre {name} ne correspond parfaitement à cette version"), 5.0) }
+            let f = list.remove(0);
+            let Ok(path) = subs::save(&f, &self.imdb, Path::new(&self.file)) else { return self.say("Impossible d'enregistrer les sous-titres", 4.0) };
+            if !self.add_sub(&path, true) { continue }
+            self.set("sub-visibility", true);
+            self.refresh_tracks();
+            return self.say(if f.sure { format!("Sous-titres en {name} : synchronisés avec cette version") } else { format!("Sous-titres en {name} : version non garantie") }, 4.0);
         }
-        self.say("Je cherche des sous-titres français…", 8.0);
-        self.start_search();
+    }
+    fn online(&mut self, lang: Lang) {
+        if self.subs_searching.is_some() { return }
+        if self.subs_found.contains_key(&lang) { self.next_found(lang, true) } else { self.start_search(lang) }
+    }
+    fn online_row(&self, lang: Lang) -> Item {
+        let name = lang.name();
+        let mut label = format!("Chercher en {name}");
+        let value = match self.subs_found.get(&lang) {
+            _ if self.subs_searching == Some(lang) => Some("recherche…".to_string()),
+            None => None,
+            Some(l) => match l.iter().filter(|f| f.sure).count() {
+                0 if l.is_empty() => Some("rien d'autre".into()),
+                0 => { label = format!("Essayer en {name}"); Some(format!("{} non garantis", l.len())) }
+                n => { label = format!("Un autre en {name}"); Some(format!("{n} synchronisés")) }
+            },
+        };
+        Item { value, ..item(label, Do::Online(lang)) }
     }
     fn seek(&mut self, d: f64, exact: bool) {
         self.mpv.call(json!(["seek", d, if exact { "relative+exact" } else { "relative+keyframes" }]));
@@ -599,14 +618,20 @@ impl Session {
             Menu::Subs => {
                 let (vis, cur) = (self.subs_on(), self.current_sub());
                 let mut v = vec![Item { on: cur.is_none() || !vis, ..item("Aucun", Do::Track("sid", 0)) }];
-                v.extend(self.tracks("sub").iter().map(|t| Item { on: vis && t["selected"] == true, ..item(track_name(t), Do::Track("sid", t["id"].as_i64().unwrap_or(0))) }));
+                let mut last = "";
+                for t in &self.tracks("sub") {
+                    let from = origin(t);
+                    v.push(Item { on: vis && t["selected"] == true, value: Some(from.into()), sep: !last.is_empty() && from != last,
+                        ..item(track_name(t), Do::Track("sid", t["id"].as_i64().unwrap_or(0))) });
+                    last = from;
+                }
+                if subs::valid_imdb(&self.imdb) {
+                    v.extend(Lang::ALL.iter().enumerate().map(|(i, l)| Item { sep: i == 0, ..self.online_row(*l) }));
+                }
                 v.push(Item { sep: true, ..knob("Taille", pct(self.num("sub-scale", 1.0)), Knob::SubSize) });
                 v.push(knob("Décalage", sec(self.num("sub-delay", 0.0), 1), Knob::SubDelay));
                 v.push(knob("Hauteur", format!("{:.0}", 100.0 - self.sub_pos), Knob::SubPos));
                 v.push(knob("Style", STYLES[self.style as usize].into(), Knob::SubStyle));
-                if subs::valid_imdb(&self.imdb) {
-                    v.push(item(if self.subs_found || self.subs_cached { "Essayer un autre sous-titre" } else { "Chercher en ligne" }, Do::Online));
-                }
                 ("Sous-titres", v)
             }
             Menu::Audio => {
@@ -665,7 +690,7 @@ impl Session {
             Do::Chapter(i) => { self.set("chapter", i as i64); self.menu.clear(); self.awake(3.0) }
             Do::Restart => { self.mpv.call(json!(["seek", 0, "absolute"])); self.menu.clear(); self.awake(3.0) }
             Do::Quit => { self.mpv.call(json!(["quit"])); }
-            Do::Online => self.online(),
+            Do::Online(l) => self.online(l),
             Do::Nothing => {}
         }
     }
@@ -950,10 +975,52 @@ mod tests {
         assert_eq!(r.aid, Some(2), "la piste son doit être retenue");
     }
 
+    /// Vrai film, vrai serveur : `CINE_FILM=… CINE_IMDB=tt… CINE_CAPTURES=dossier cargo test -- --ignored vrais_sous_titres`
+    #[test]
+    #[ignore]
+    fn vrais_sous_titres() {
+        let (file, id) = (std::env::var("CINE_FILM").unwrap(), std::env::var("CINE_IMDB").unwrap());
+        let (tx, rx) = channel();
+        let p = Player::new(move |r| { let _ = tx.send(r); }, || {});
+        let open = |sid: Option<i64>| p.play(Request { id: id.clone(), title: "Essai".into(), file: file.clone(), start: 1200.0, volume: 80, sub_scale: 1.0, sid, ..Default::default() });
+        let snap = |what: &str, ok: &dyn Fn(&Snapshot) -> bool| {
+            let t = Instant::now();
+            while !p.snap.lock().unwrap().as_ref().is_some_and(ok) {
+                assert!(t.elapsed().as_secs() < 45, "{what} : {:?}", p.snap.lock().unwrap());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        open(None);
+        snap("ouverture", &|s| s.pos > 1200);
+        for (n, name) in [(2.0, "Chinois"), (1.0, "Anglais")] {
+            p.act("chercher", n, "manette");
+            snap(name, &|s| s.subs.iter().any(|t| t.on && t.name.contains(name) && t.name.ends_with("téléchargé")));
+        }
+        p.act("subs", 0.0, "manette");
+        std::thread::sleep(Duration::from_millis(1500));
+        p.act("capture", 0.0, "sous-titres");
+        std::thread::sleep(Duration::from_millis(1500));
+        p.act("stop", 0.0, "telephone");
+        let r = rx.iter().find(|r| r.done).unwrap();
+        assert_eq!((r.sid, r.error), (Some(ONLINE), None));
+        // à la reprise, le dernier choisi revient tout seul
+        open(r.sid);
+        snap("reprise", &|s| s.subs.iter().any(|t| t.on && t.name == "Anglais · téléchargé") && s.subs.iter().any(|t| t.name.starts_with("Chinois") && t.name.ends_with("téléchargé")));
+        println!("{:#?}", p.snap.lock().unwrap().as_ref().unwrap().subs);
+        p.act("stop", 0.0, "telephone");
+        rx.iter().find(|r| r.done).unwrap();
+    }
+
     #[test]
     fn noms_de_pistes() {
         assert_eq!(track_name(&json!({"id": 1, "type": "audio", "lang": "fre", "demux-channel-count": 6})), "Français · 5.1");
-        assert_eq!(track_name(&json!({"id": 2, "type": "sub", "lang": "zh-CN", "external": true})), "Chinois · fichier");
+        assert_eq!(track_name(&json!({"id": 2, "type": "sub", "lang": "zh-CN", "external": true})), "Chinois");
+        assert_eq!(full_name(&json!({"id": 4, "type": "sub", "lang": "zh-CN", "external": true, "external-filename": "/films/a.zh.srt"})), "Chinois · fichier");
+        let mine = crate::store::DATA.join("sous-titres");
+        let at = |n: &str| full_name(&json!({"id": 5, "type": "sub", "external": true, "external-filename": mine.join(n).to_string_lossy()}));
+        assert_eq!(at("tt1-aaaaaaaa-7.ok.zho.srt"), "Chinois simplifié · téléchargé");
+        assert_eq!(at("tt1-aaaaaaaa-7.nc.eng.srt"), "Anglais · non garanti");
+        assert_eq!(full_name(&json!({"id": 6, "type": "sub", "lang": "fre"})), "Français · intégré");
         assert_eq!(track_name(&json!({"id": 3, "type": "sub", "lang": "eng", "title": "English SDH"})), "Anglais · English SDH");
         assert_eq!(clock(3725.4), "1:02:05");
     }
