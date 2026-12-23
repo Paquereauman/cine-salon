@@ -1104,6 +1104,8 @@ impl App {
             pen.setting("Codecs vidéo", r(90.0, y, row_w, 64.0), label, value, |a| codecs::press(&a.core));
             y += step;
         }
+        pen.setting("Test de lecture", r(90.0, y, row_w, 64.0), "Tester la fluidité (environ 4 minutes)", "Lancer", |a| crate::bench::press(&a.core));
+        y += step;
         for folder in &cfg.folders {
             let f = folder.clone();
             pen.setting(&format!("dossier/{f}"), r(90.0, y, row_w, 64.0), folder, "Retirer", move |a| {

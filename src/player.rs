@@ -135,7 +135,7 @@ const WATCHED: [&str; 28] = ["pause", "time-pos", "duration", "volume", "mute", 
 
 /// Façons de lire, de la plus rapide à la plus tolérante.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Way { Fast, Plain, Boxed }
+pub enum Way { Fast, Plain, Boxed }
 impl Way {
     fn next(self) -> Option<Way> {
         // le Flatpak a ses codecs et décode avec la carte graphique : bien mieux que tout confier au processeur
@@ -154,7 +154,7 @@ impl Way {
     }
 }
 /// Belle image quand la puce graphique a de la marge (jusqu'à 1440p), et retour aux réglages légers si elle décroche.
-const FINER: [(&str, &str, &str); 6] = [("dither", "fruit", "no"), ("scale", "spline36", "bilinear"), ("dscale", "mitchell", "bilinear"), ("correct-downscaling", "yes", "no"),
+pub const FINER: [(&str, &str, &str); 6] = [("dither", "fruit", "no"), ("scale", "spline36", "bilinear"), ("dscale", "mitchell", "bilinear"), ("correct-downscaling", "yes", "no"),
     ("sigmoid-upscaling", "yes", "no"), ("deband", "yes", "no")];
 const UNREADABLE: &str = if cfg!(target_os = "linux") { "Ce film ne peut pas être lu : essaie Réglages, Codecs vidéo" } else { "Ce fichier ne peut pas être lu" };
 
@@ -176,13 +176,13 @@ fn has_video_params(v: &Value) -> bool {
 }
 
 /// Adapte automatiquement la fréquence de l'écran (ex. 23,98 Hz sur KDE Wayland) au film, puis la restaure à l'arrêt.
-struct ScreenMode {
+pub struct ScreenMode {
     output: String,
     restore_id: String,
 }
 
 impl ScreenMode {
-    fn apply(target_fps: f64) -> Option<Self> {
+    pub fn apply(target_fps: f64) -> Option<Self> {
         if !cfg!(target_os = "linux") { return None }
         let out = std::process::Command::new("kscreen-doctor").arg("-o").output().ok()?;
         if !out.status.success() { return None }
@@ -272,7 +272,7 @@ fn parse_kscreen_mode(raw: &str, target_fps: f64) -> Option<(String, String, Str
 /// `sid` retenu quand la piste choisie est un sous-titre téléchargé : son numéro change d'une fois à l'autre.
 const ONLINE: i64 = 9999;
 
-fn arguments(r: &Request, way: Way) -> Vec<String> {
+pub fn arguments(r: &Request, way: Way) -> Vec<String> {
     let mut a: Vec<String> = ["--no-config", "--force-window=immediate", "--idle=no", "--keep-open=no", "--osc=no", "--osd-level=0",
         "--osd-bar=no", "--input-default-bindings=no", "--input-vo-keyboard=yes", "--cache=yes",
         "--demuxer-max-bytes=300MiB", "--demuxer-max-back-bytes=150MiB", "--demuxer-readahead-secs=60", "--cache-pause-wait=1", "--hr-seek=no",

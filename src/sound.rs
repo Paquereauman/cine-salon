@@ -43,7 +43,7 @@ pub fn start(core: Arc<Core>) {
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(_) => return,
             };
-            if core.player().active() { out = None; continue }
+            if core.player().active() || crate::bench::running() { out = None; continue }
             let (ui, ambient) = {
                 let c = core.cfg.lock().unwrap();
                 (c.sound_ui, Ambient::from_cfg(c.sound_ambient, &c.ambient_style))

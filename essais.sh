@@ -10,5 +10,7 @@ make "$1/hdr-ac3.mkv" "${hevc[@]}" -color_primaries bt2020 -color_trc smpte2084 
 make "$1/h264-dts.mkv" "${h264[@]}" -c:a dca -strict -2 -ac 2 -ar 48000
 make "$1/h264-aac.mp4" "${h264[@]}" -c:a aac
 make "$1/mpeg2-flac.mkv" -c:v mpeg2video -c:a flac
+# Assez longue pour le test de fluidité, à part pour ne pas rallonger les autres essais.
+ffmpeg -v error -y -f lavfi -i testsrc2=s=640x360:r=24:d=60 -f lavfi -i sine=d=60 -shortest "${h264[@]}" -c:a aac "$(dirname "$1")/long.mkv"
 # Le son marche, mais aucun décodeur ne connaît cette image.
 LC_ALL=C sed 's#V_MPEGH/ISO/HEVC#V_MPEGH/ISO/XXXX#' "$1/hevc10-eac3.mkv" > "$1/illisible.avi_"

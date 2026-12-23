@@ -609,6 +609,11 @@ impl eframe::App for App {
             p.text((self.size / 2.0).to_pos2(), Align2::CENTER_CENTER, "Lecture en cours", font(34.0, 1), MUTED);
             return;
         }
+        if crate::bench::running() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) { crate::bench::cancel() }
+            p.text((self.size / 2.0).to_pos2(), Align2::CENTER_CENTER, "Test de lecture en cours", font(34.0, 1), MUTED);
+            return;
+        }
         self.inputs(&ctx);
         self.draw(&ctx, p);
         ctx.set_cursor_icon(if self.mouse.elapsed().as_secs() < 3 { egui::CursorIcon::Default } else { egui::CursorIcon::None });

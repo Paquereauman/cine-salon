@@ -31,6 +31,15 @@ pub fn find() -> Option<PathBuf> {
     places.into_iter().find(|p| p.is_file())
 }
 
+/// Première ligne de `mpv --version`.
+pub fn version() -> Option<String> {
+    let mut c = Command::new(find()?);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // sans fenêtre noire
+    let out = c.arg("--version").stdin(Stdio::null()).output().ok()?;
+    String::from_utf8_lossy(&out.stdout).lines().next().map(String::from)
+}
+
 /// La version Flatpak de mpv embarque ses propres codecs : secours quand celle du système échoue.
 pub fn flatpak() -> bool {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();

@@ -100,12 +100,17 @@ impl Core {
     /// Un bouton, d'où qu'il vienne : au lecteur s'il tourne, sinon à l'écran.
     pub fn press(&self, action: &str, n: f64, source: &'static str) {
         if self.player().active() { return self.player().act(action, n, source) }
+        if crate::bench::running() {
+            if action == "back" { crate::bench::cancel() }
+            return;
+        }
         if source == "manette" && !self.focused.load(Ordering::Relaxed) { return }
         let _ = self.ui.send(Ui::Press(action.into(), n));
         self.changed();
     }
 
     pub fn play(&self, id: &str, from_start: bool) {
+        if crate::bench::running() { return self.toast("Test de lecture en cours") }
         let cat = self.catalog();
         let Some(f) = cat.find(id).map(|i| &cat.films[i]) else { return };
         let Some(v) = f.versions.iter().find(|v| Path::new(&v.path).exists()) else {

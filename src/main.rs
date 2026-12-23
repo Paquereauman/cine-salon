@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod autostart;
+mod bench;
 mod codecs;
 mod core;
 mod discover;
@@ -94,6 +95,7 @@ fn main() {
         eprintln!("Affichage impossible : {e}");
     }
     done.player().act("stop", 0.0, "clavier");
+    bench::stop();
     update::restart_if_asked();
 }
 
