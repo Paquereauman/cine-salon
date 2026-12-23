@@ -23,7 +23,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           bash essais.sh essais/videos
-          cp "$(ls -t target/debug/deps/cine_salon-* | grep -v '\.d$' | head -1)" essais/tests
+          cp "$(cargo test --locked --no-run --message-format=json | jq -r 'select(.executable != null and .profile.test) | .executable' | tail -1)" essais/tests
       - if: runner.os == 'Linux'
         uses: actions/upload-artifact@v4
         with: { name: essais, path: essais, if-no-files-found: error }
