@@ -147,12 +147,12 @@ impl Way {
     fn options(self) -> &'static [&'static str] {
         match self {
             // réglages légers d'abord : une petite puce graphique (Vega 8) doit tenir la 4K HDR ; `finer` embellit ensuite la HD
-            Way::Fast if cfg!(target_os = "linux") => &["--profile=fast", "--dither=fruit", "--vo=gpu-next,gpu", "--hwdec=vaapi,auto-safe", "--hwdec-codecs=all", "--tone-mapping=bt.2446a"],
-            Way::Fast => &["--vo=gpu-next,gpu", "--hwdec=auto", "--hwdec-codecs=all", "--tone-mapping=bt.2446a"],
+            Way::Fast if cfg!(target_os = "linux") => &["--profile=fast", "--dither=no", "--vo=gpu-next,gpu", "--hwdec=vaapi,auto-safe", "--hwdec-codecs=all", "--tone-mapping=hable"],
+            Way::Fast => &["--vo=gpu-next,gpu", "--hwdec=auto", "--hwdec-codecs=all", "--tone-mapping=hable"],
             // sans la carte graphique pour décoder, avec l'affichage le plus simple
             Way::Plain if cfg!(windows) => &["--vo=gpu", "--hwdec=no", "--profile=fast"],
             Way::Plain => &["--vo=gpu,x11", "--hwdec=no", "--profile=fast"],
-            Way::Boxed => &["--profile=fast", "--dither=fruit", "--vo=gpu-next,gpu,x11", "--hwdec=vaapi,auto-safe", "--hwdec-codecs=all", "--tone-mapping=bt.2446a"],
+            Way::Boxed => &["--profile=fast", "--dither=no", "--vo=gpu-next,gpu,x11", "--hwdec=vaapi,auto-safe", "--hwdec-codecs=all", "--tone-mapping=hable"],
         }
     }
 }
@@ -209,7 +209,7 @@ fn session(req: &Request, way: Way, round: u64, tx: &Sender<Msg>, rx: &Receiver<
         mpv, props: HashMap::new(), title: req.title.clone(), menu: vec![], show: now + Duration::from_secs(5), vol: now, quit: now, toast: None,
         pad: true, style: req.sub_style, aspect: 0, zones: vec![], width: 1280.0, buf: String::new(), sent: String::new(), mouse: None, pos: req.start, sub_pos: 100.0,
         tx: tx.clone(), round, imdb: req.id.clone(), file: req.file.clone(), subs_online: req.subs_online,
-        sid: req.sid, subs_searching: None, subs_found: HashMap::new(),
+        sid: req.sid, subs_searching: None, subs_found: HashMap::new(), show_fps: false,
     };
     for (key, action) in KEYS {
         let repeat = if matches!(*action, "up" | "down" | "left" | "right" | "volup" | "voldown" | "subup" | "subdown") { "repeatable " } else { "" };
@@ -314,7 +314,7 @@ const KEYS: &[(&str, &str)] = &[("UP", "up"), ("DOWN", "down"), ("LEFT", "left")
     ("i", "info"), ("PGUP", "prev"), ("PGDWN", "next"), ("+", "volup"), ("-", "voldown"), ("KP_ADD", "volup"), ("KP_SUBTRACT", "voldown"),
     ("0", "mute"), ("g", "subup"), ("G", "subdown"), ("q", "stop"), ("CLOSE_WIN", "stop"), ("PLAYPAUSE", "playpause"), ("VOLUME_UP", "volup"),
     ("VOLUME_DOWN", "voldown"), ("STOP", "stop"), ("WHEEL_UP", "volup"), ("WHEEL_DOWN", "voldown"), ("MBTN_RIGHT", "menu"), ("MBTN_BACK", "back"),
-    ("MBTN_LEFT", "click"), ("f", "fullscreen")];
+    ("MBTN_LEFT", "click"), ("f", "fullscreen"), ("d", "fps")];
 
 // ---------- menus ----------
 #[derive(Clone, Copy, PartialEq)]
@@ -433,6 +433,7 @@ struct Session {
     subs_searching: Option<Lang>,
     /// Résultats pas encore essayés, garantis d'abord.
     subs_found: HashMap<Lang, Vec<Found>>,
+    show_fps: bool,
 }
 
 impl Session {
@@ -573,9 +574,24 @@ impl Session {
         let (name, code, _) = subs::describe(&p);
         self.mpv.call(json!(["sub-add", p, if select { "select" } else { "auto" }, name, code])).is_some()
     }
-    /// Film ouvert : remet les sous-titres déjà téléchargés, sinon en cherche en français s'il en faut.
+    /// Film ouvert : préfère les sous-titres texte légers (SRT/ASS) aux bitmaps PGS en 4K, puis remet ceux déjà téléchargés.
     fn loaded(&mut self) {
         self.refresh_tracks();
+        // Les sous-titres PGS/DVD sont des images 4K dessinées par le CPU : si un SRT/ASS identique existe, il est bien plus fluide.
+        if let Some(cur) = self.tracks("sub").into_iter().find(|t| t["selected"] == true) {
+            if matches!(cur["codec"].as_str(), Some("hdmv_pgs_subtitle" | "dvd_subtitle")) {
+                let lang = cur["lang"].as_str().unwrap_or("");
+                let forced = cur["forced"] == true;
+                if let Some(id) = self.tracks("sub").into_iter()
+                    .find(|t| matches!(t["codec"].as_str(), Some("subrip" | "ass" | "ssa" | "webvtt"))
+                        && t["lang"].as_str().unwrap_or("") == lang && (t["forced"] == true) == forced)
+                    .and_then(|t| t["id"].as_i64())
+                {
+                    self.set("sid", id);
+                    self.refresh_tracks();
+                }
+            }
+        }
         let kept = subs::cached(&self.imdb, Path::new(&self.file));
         let wanted = self.sid == Some(ONLINE) || self.current_sub().is_none() && self.sid.map_or(!self.french_audio(), |s| s > 0);
         for (i, k) in kept.iter().enumerate() { self.add_sub(&k.path, wanted && i + 1 == kept.len()); }
@@ -748,12 +764,18 @@ impl Session {
             "seekto" => { self.mpv.call(json!(["seek", n, "absolute"])); self.awake(3.5) }
             "info" => if Instant::now() < self.show { self.show = Instant::now() } else { self.awake(8.0) },
             "fullscreen" => self.set("fullscreen", !self.yes("fullscreen")),
+            "fps" => {
+                self.show_fps = !self.show_fps;
+                self.set("osd-msg1", if self.show_fps { "${estimated-display-fps} fps · ${video-params/w}x${video-params/h} · ${hwdec-current} · ${frame-drop-count} drops" } else { "" });
+                self.set("osd-level", if self.show_fps { 1 } else { 0 });
+                self.say(if self.show_fps { "Compteur FPS affiché (touche D)" } else { "Compteur FPS masqué" }, 1.6);
+            }
             "stop" => { self.mpv.call(json!(["quit"])); }
             "click" => self.click(),
             _ if !self.menu.is_empty() => self.menu_act(a),
-            "left" | "right" => {                              // plus on maintient, plus on avance vite
+            "left" | "right" => {                              // plus on maintient, plus on avance vite (keyframes pour la 4K)
                 let step = if n > 24.0 { 60.0 } else if n > 8.0 { 30.0 } else { 10.0 };
-                self.seek(if a == "left" { -step } else { step }, step == 10.0)
+                self.seek(if a == "left" { -step } else { step }, false)
             }
             "up" => self.volume(5.0),
             "down" => self.volume(-5.0),
