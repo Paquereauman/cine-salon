@@ -92,6 +92,16 @@ mod tests {
         v
     }
 
+    /// `CINE_FILM=film.mkv cargo test -- --ignored --nocapture instants_du_film`
+    #[test]
+    #[ignore]
+    fn instants_du_film() {
+        let t = std::time::Instant::now();
+        let v = subtitle_times(Path::new(&std::env::var("CINE_FILM").unwrap()));
+        eprintln!("en {:.1} s", t.elapsed().as_secs_f64());
+        println!("INSTANTS {}", serde_json::json!(v));
+    }
+
     #[test]
     fn index_du_mkv() {
         let track = |n: u8, kind: u8, codec: &[u8]| el(&[0xAE], &[el(&[0xD7], &[n]), el(&[0x83], &[kind]), el(&[0x86], codec)].concat());

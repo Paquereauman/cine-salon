@@ -2,18 +2,21 @@
 //! l'empreinte du film est la bonne, ou si ses répliques tombent en même temps que celles d'une piste déjà calée sur ce fichier.
 use crate::names::fold;
 use crate::store::DATA;
+use crate::voice::{self, Heard};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const BASE: &str = "https://opensubtitles-v3.strem.io";
 const MAX_BYTES: u64 = 3_000_000;
 const MAX_RESULTS: usize = 12;
-/// Pistes comparées, et seuil dans chaque quart du film (bonne version : 0,67 à 1 ; mauvaise : 0,1 à 0,6).
-const MATCH: f64 = 0.65;
+/// Accord minimal, hasard déduit, dans chaque sixième du film. Mesuré sur 14 films : 0,02 au plus avec les sous-titres d'un autre film.
+const MATCH: f64 = 0.35;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sub {
@@ -210,32 +213,60 @@ fn list(imdb: &str, path: &Path) -> Result<Vec<Sub>, String> {
 }
 
 // ---------- synchronisation ----------
+/// Correction à apporter à un sous-titre : `instant du film = instant du sous-titre × speed + shift`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fit { pub speed: f64, pub shift: f64, pub score: f64 }
+
+/// Rapports entre 23,976, 24 et 25 images par seconde.
+pub const SPEEDS: [f64; 7] = [1.0, 25.0 / 23.976, 23.976 / 25.0, 25.0 / 24.0, 24.0 / 25.0, 24.0 / 23.976, 23.976 / 24.0];
+
 /// Part des répliques qui commencent, à `tol` près, en même temps qu'une réplique de référence.
-fn share(cues: &[f64], refs: &[f64], shift: f64, tol: f64) -> f64 {
-    let n = cues.iter().filter(|c| {
-        let i = refs.partition_point(|r| *r < *c + shift - tol);
-        refs.get(i).is_some_and(|r| *r <= *c + shift + tol)
+fn share(cues: &[f64], refs: &[f64], (speed, shift): (f64, f64), tol: f64) -> f64 {
+    let n = cues.iter().map(|c| c * speed + shift).filter(|c| {
+        let i = refs.partition_point(|r| *r < c - tol);
+        refs.get(i).is_some_and(|r| *r <= c + tol)
     }).count();
     n as f64 / cues.len().max(1) as f64
 }
 
-/// Décalage constant à appliquer et qualité, si les deux pistes suivent le même montage du début à la fin.
-fn sync(cues: &[f64], refs: &[f64]) -> Option<(f64, f64)> {
-    if cues.len() < 60 || refs.len() < 100 { return None }
-    let mut tries: Vec<(f64, f64)> = (-600..=600).map(|i| i as f64 / 10.0).map(|s| (share(cues, refs, s, 0.2), s)).collect();
-    tries.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.abs().total_cmp(&b.1.abs())));
-    let (coarse, chance) = (tries[0].1, tries[tries.len() / 2].0);
+/// Vitesse et décalage qui font tomber les répliques ensemble, si les deux pistes suivent le même montage du début à la fin.
+fn sync(cues: &[f64], refs: &[f64]) -> Option<Fit> {
+    let mut refs = refs.to_vec();
+    refs.dedup_by(|a, b| (*a - *b).abs() < 0.01);
+    let refs = &refs[..];
+    // un index abîmé donne le même instant partout
+    if cues.len() < 60 || refs.len() < 100 || refs[refs.len() - 1] - refs[0] < (cues[cues.len() - 1] - cues[0]) * 0.5 { return None }
+    // dixièmes de seconde proches d'une réplique de référence
+    let mut near = vec![false; (refs[refs.len() - 1].clamp(0.0, 100_000.0) * 10.0) as usize + 4];
+    for r in refs {
+        let i = (r * 10.0).round() as usize;
+        for x in near.iter_mut().take(i + 3).skip(i.saturating_sub(2)) { *x = true }
+    }
+    // au-dessus du hasard : 0 = pas mieux que n'importe quel décalage, 1 = tout tombe juste
+    let above = |v: f64, chance: f64| (v - chance) / (1.0 - chance).max(0.05);
+    let (mut best, mut speed, mut coarse) = (f64::MIN, 1.0, 0.0);
+    for k in SPEEDS {
+        let mut tries: Vec<(usize, i64)> = (-600..=600).map(|s| (cues.iter()
+            .filter(|c| usize::try_from((*c * k * 10.0).round() as i64 + s).is_ok_and(|i| near.get(i) == Some(&true))).count(), s)).collect();
+        tries.sort_by_key(|t| (std::cmp::Reverse(t.0), t.1.abs()));
+        let part = |i: usize| tries[i].0 as f64 / cues.len() as f64;
+        let v = above(part(0), part(tries.len() / 2));
+        if v > best + 0.01 { (best, speed, coarse) = (v, k, tries[0].1 as f64 / 10.0) }
+    }
     // affine le décalage sur l'écart médian des répliques qui se répondent
     let mut gaps: Vec<f64> = cues.iter().filter_map(|c| {
-        let i = refs.partition_point(|r| *r < c + coarse);
+        let c = c * speed + coarse;
+        let i = refs.partition_point(|r| *r < c);
         [i.checked_sub(1), Some(i)].into_iter().flatten().filter_map(|i| refs.get(i)).map(|r| r - c)
-            .filter(|g| (g - coarse).abs() <= 0.3).min_by(|a, b| (a - coarse).abs().total_cmp(&(b - coarse).abs()))
+            .filter(|g| g.abs() <= 0.3).min_by(|a, b| a.abs().total_cmp(&b.abs()))
     }).collect();
     if gaps.is_empty() { return None }
     gaps.sort_by(f64::total_cmp);
-    let shift = gaps[gaps.len() / 2];
-    let worst = cues.chunks(cues.len().div_ceil(4)).map(|c| share(c, refs, shift, 0.3)).fold(1.0, f64::min);
-    (worst >= MATCH && worst >= chance + 0.25).then_some((if shift.abs() < 0.15 { 0.0 } else { shift }, worst))
+    let shift = coarse + gaps[gaps.len() / 2];
+    let mut chance: Vec<f64> = (-15..15).map(|s| share(cues, refs, (speed, s as f64 * 4.0 + 1.7), 0.3)).collect();
+    chance.sort_by(f64::total_cmp);
+    let score = cues.chunks(cues.len().div_ceil(6)).map(|c| above(share(c, refs, (speed, shift), 0.3), chance[15])).fold(1.0, f64::min);
+    (score >= MATCH).then_some(Fit { speed, shift: if speed == 1.0 && shift.abs() < 0.15 { 0.0 } else { shift }, score })
 }
 
 fn clock(t: f64) -> String {
@@ -246,14 +277,15 @@ fn span(line: &str) -> Option<(f64, f64)> {
     let (a, b) = line.split_once("-->")?;
     Some((timestamp(a.trim())?, timestamp(b.split_whitespace().next()?)?))
 }
+pub fn spans(text: &str) -> Vec<(f64, f64)> { text.lines().filter_map(span).collect() }
 fn starts(text: &str) -> Vec<f64> {
     let mut v: Vec<f64> = text.lines().filter_map(span).map(|s| s.0).collect();
     v.sort_by(f64::total_cmp);
     v
 }
-fn shifted(text: &str, by: f64) -> String {
-    if by == 0.0 { return text.into() }
-    text.lines().map(|l| span(l).map_or_else(|| l.to_string(), |(a, b)| format!("{} --> {}", clock(a + by), clock(b + by))) + "\n").collect()
+fn shifted(text: &str, speed: f64, by: f64) -> String {
+    if by == 0.0 && speed == 1.0 { return text.into() }
+    text.lines().map(|l| span(l).map_or_else(|| l.to_string(), |(a, b)| format!("{} --> {}", clock(a * speed + by), clock(b * speed + by))) + "\n").collect()
 }
 
 // ---------- recherche ----------
@@ -285,35 +317,105 @@ fn read_all(subs: Vec<Sub>) -> Vec<(Sub, String)> {
 }
 
 fn judge(sub: Sub, text: String, refs: &[Vec<f64>], duration: f64) -> Option<Found> {
-    if !duration_ok(duration, srt_end(&text)?, sub.exact) { return None }
+    let end = srt_end(&text)?;
     let cues = starts(&text);
-    let best = refs.iter().filter_map(|r| sync(&cues, r)).max_by(|a, b| a.1.total_cmp(&b.1));
-    Some(match best {
-        Some((shift, score)) => Found { text: shifted(&text, shift), sure: true, score: score + sub.exact as u8 as f64, sub },
-        None => Found { text, sure: sub.exact && refs.is_empty(), score: 0.5, sub },
-    })
+    if let Some(f) = refs.iter().filter_map(|r| sync(&cues, r)).max_by(|a, b| a.score.total_cmp(&b.score)) {
+        return Some(Found { text: shifted(&text, f.speed, f.shift), sure: true, score: f.score + sub.exact as u8 as f64, sub });
+    }
+    duration_ok(duration, end, sub.exact).then(|| Found { text, sure: sub.exact && refs.is_empty(), score: 0.5, sub })
 }
 
-/// Sous-titres de cette langue, les garantis d'abord ; ceux déjà gardés pour ce fichier sont écartés.
-pub fn search(imdb: &str, file: &Path, lang: Lang, duration: f64) -> Result<Vec<Found>, String> {
+/// Sans piste intégrée : cale les sous-titres sur les voix du film, puis les uns par rapport aux autres.
+/// `others` : autres langues, seulement pour confirmer.
+fn by_ear(mine: Vec<(Sub, String)>, others: Vec<(Sub, String)>, file: &Path, duration: f64, center: bool) -> Vec<Found> {
+    let cache = DATA.join("sous-titres").join(format!("{}.voix", mark(file)));
+    let mut extracts = voice::load(&cache);
+    let texts: Vec<&String> = mine.iter().chain(&others).map(|x| &x.1).collect();
+    let mut heard = vec![];
+    for count in [voice::FIRST, voice::ALL] {
+        if extracts.len() < count {
+            voice::listen(file, duration, center, &mut extracts, count);
+            // un disque débranché ne doit pas laisser de trace
+            if extracts.iter().filter(|e| !e.curve.is_empty()).count() * 4 >= count * 3 { voice::store(&cache, &extracts) }
+        }
+        let next = AtomicUsize::new(0);
+        let got = Mutex::new(vec![None; texts.len()]);
+        std::thread::scope(|s| for _ in 0..4 { s.spawn(|| loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(t) = texts.get(i) else { return };
+            let h = voice::compare(&extracts, &spans(t));
+            got.lock().unwrap()[i] = h;
+        }); });
+        heard = got.into_inner().unwrap();
+        if heard.iter().flatten().any(Heard::sure) { break }
+    }
+    let cues: Vec<Vec<f64>> = texts.iter().map(|t| starts(t)).collect();
+    let fits = settle(&heard, &cues, duration / 2.0);
+    mine.into_iter().zip(fits).filter_map(|((sub, text), fit)| match fit {
+        Some(f) => Some(Found { text: shifted(&text, f.speed, f.shift), sure: true, score: f.score, sub }),
+        None => judge(Sub { exact: false, ..sub }, text, &[], duration),
+    }).collect()
+}
+
+/// Le sous-titre entendu nettement et suivi par le plus d'autres sert d'étalon. Ceux qui suivent le même montage se calent
+/// dessus à la réplique près, et la médiane de ce que chacun a donné à l'oreille corrige l'étalon.
+fn settle(heard: &[Option<Heard>], cues: &[Vec<f64>], middle: f64) -> Vec<Option<Fit>> {
+    let sure: Vec<(usize, Heard)> = heard.iter().enumerate().filter_map(|(i, h)| h.filter(Heard::sure).map(|h| (i, h))).collect();
+    let group = |(i, h): &(usize, Heard)| {
+        let pivot: Vec<f64> = cues[*i].iter().map(|c| c * h.speed + h.shift).collect();
+        let near: Vec<Option<Fit>> = cues.iter().map(|c| sync(c, &pivot)).collect();
+        (near.iter().flatten().count(), h.peak, near)
+    };
+    let mut best = sure.clone();
+    best.sort_by(|a, b| b.1.peak.total_cmp(&a.1.peak));
+    let Some((count, _, near)) = best.iter().take(4).map(group).max_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))) else { return vec![None; heard.len()] };
+    if count < 2 {
+        // personne ne confirme : chacun garde ce qu'il a donné à l'oreille
+        return heard.iter().map(|h| h.filter(Heard::sure).map(|h| Fit { speed: h.speed, shift: h.shift, score: 0.5 })).collect();
+    }
+    // au milieu du film : écart entre ce que chacun a entendu et ce que dit l'étalon
+    let mut gaps: Vec<f64> = heard.iter().zip(&near).filter_map(|(h, f)| {
+        let (h, f) = (h.filter(Heard::maybe)?, (*f)?);
+        let t = (middle - f.shift) / f.speed;
+        Some(t * h.speed + h.shift - middle).filter(|g| g.abs() < 1.0)
+    }).collect();
+    gaps.sort_by(f64::total_cmp);
+    let fix = gaps.get(gaps.len() / 2).copied().unwrap_or(0.0);
+    // un sous-titre seul contre les autres suit sans doute un autre montage : pas garanti
+    near.into_iter().map(|f| f.map(|f| Fit { shift: f.shift + fix, ..f })).collect()
+}
+
+/// Sous-titres de cette langue, les garantis d'abord ; les garantis déjà gardés pour ce fichier sont écartés.
+/// `listening` est appelé si le film doit être écouté : cela prend plus longtemps.
+pub fn search(imdb: &str, file: &Path, lang: Lang, duration: f64, center: bool, listening: impl Fn()) -> Result<Vec<Found>, String> {
     let all = list(imdb, file)?;
-    let have: HashSet<String> = cached(imdb, file).into_iter().map(|k| k.id).collect();
+    let (sure, doubt): (Vec<Kept>, Vec<Kept>) = cached(imdb, file).into_iter().partition(|k| describe(&k.path.to_string_lossy()).2);
     let mut seen = HashSet::new();
-    let mine: Vec<Sub> = all.iter().filter(|s| lang.has(&s.lang) && !have.contains(&clean(&s.id)) && seen.insert(s.url.clone())).cloned().collect();
+    let mine: Vec<Sub> = all.iter().filter(|s| lang.has(&s.lang) && !sure.iter().any(|k| k.id == clean(&s.id)) && seen.insert(s.url.clone())).cloned().collect();
     if mine.is_empty() { return Ok(vec![]) }
     let mut refs = crate::mkv::subtitle_times(file).unwrap_or_default();
-    refs.retain(|r| r.len() >= 100);
+    // un index abîmé donne le même instant à toutes les répliques
+    refs.retain(|r| r.windows(2).filter(|w| w[1] - w[0] > 0.01).count() >= 100);
     refs.truncate(4);
     if refs.is_empty() {
         // sans piste intégrée : un sous-titre à la bonne empreinte, dans n'importe quelle langue, sert d'étalon
         let exact: Vec<Sub> = all.iter().filter(|s| s.exact).take(3).cloned().collect();
         refs = read_all(exact).iter().map(|(_, t)| starts(t)).collect();
     }
+    let mine = rank(file, mine);
     let mut out: Vec<Found> = vec![];
-    for four in rank(file, mine).chunks(4) {
-        out.extend(read_all(four.to_vec()).into_iter().filter_map(|(s, t)| judge(s, t, &refs, duration)));
-        if out.iter().filter(|f| f.sure).count() >= 3 { break } // assez de choix : inutile de faire attendre
+    if cfg!(test) && std::env::var("CINE_OREILLE").is_ok() { refs.clear() }
+    if refs.is_empty() && duration > 600.0 {
+        listening();
+        let others = Lang::ALL.iter().filter(|l| **l != lang).flat_map(|l| rank(file, all.iter().filter(|s| l.has(&s.lang)).cloned().collect()).into_iter().take(3)).collect();
+        out = by_ear(read_all(mine), read_all(others), file, duration, center);
+    } else {
+        for four in mine.chunks(4) {
+            out.extend(read_all(four.to_vec()).into_iter().filter_map(|(s, t)| judge(s, t, &refs, duration)));
+            if out.iter().filter(|f| f.sure).count() >= 3 { break } // assez de choix : inutile de faire attendre
+        }
     }
+    out.retain(|f| f.sure || !doubt.iter().any(|k| k.id == clean(&f.sub.id)));
     out.sort_by(|a, b| b.sure.cmp(&a.sure).then(b.score.total_cmp(&a.score)));
     Ok(out)
 }
@@ -364,6 +466,7 @@ pub fn save(f: &Found, imdb: &str, file: &Path) -> Result<PathBuf, String> {
     let tmp = path.with_extension("part");
     std::fs::write(&tmp, &f.text).map_err(fail)?;
     std::fs::rename(&tmp, &path).map_err(fail)?;
+    if f.sure { let _ = std::fs::remove_file(path.to_string_lossy().replace(".ok.", ".nc.")); } // remplace sa version non garantie
     Ok(path)
 }
 
@@ -466,17 +569,36 @@ mod tests {
         let refs = film(1200, 1);
         // autre traduction : une réplique sur cinq coupée ailleurs, le tout 12,4 s trop tôt
         let mut other: Vec<f64> = refs.iter().enumerate().map(|(i, t)| t - 12.4 + if i % 5 == 0 { 0.9 } else { 0.05 }).collect();
-        let (shift, score) = sync(&other, &refs).unwrap();
-        assert!((shift - 12.35).abs() < 0.06 && score > 0.7, "{shift} {score}");
-        assert_eq!(sync(&refs, &refs), Some((0.0, 1.0)));
+        let f = sync(&other, &refs).unwrap();
+        assert!(f.speed == 1.0 && (f.shift - 12.35).abs() < 0.06 && f.score > 0.6, "{f:?}");
+        assert_eq!(sync(&refs, &refs), Some(Fit { speed: 1.0, shift: 0.0, score: 1.0 }));
         // version longue : scène ajoutée au milieu
         for t in &mut other[600..] { *t += 45.0 }
         assert_eq!(sync(&other, &refs), None);
-        // autre vitesse (25 images par seconde) et autre film
-        assert_eq!(sync(&refs.iter().map(|t| t * 0.959).collect::<Vec<_>>(), &refs), None);
+        // autre vitesse (25 images par seconde), avec un décalage en plus
+        for k in SPEEDS {
+            let f = sync(&refs.iter().map(|t| (t - 7.0) / k).collect::<Vec<_>>(), &refs).unwrap();
+            assert!((f.speed - k).abs() < 1e-9 && (f.shift - 7.0).abs() < 0.1 && f.score > 0.9, "{k} {f:?}");
+        }
+        // autre film, index abîmé
+        assert_eq!(sync(&refs, &vec![0.0; 2000]), None);
         assert_eq!(sync(&film(1200, 9), &refs), None);
         assert_eq!(sync(&refs[..20], &refs), None);
-        assert_eq!(shifted("1\n00:00:01,000 --> 00:00:02,500\nA --> B\n", 3661.25), "1\n01:01:02,250 --> 01:01:03,750\nA --> B\n");
+        assert_eq!(shifted("1\n00:00:01,000 --> 00:00:02,500\nA --> B\n", 1.0, 3661.25), "1\n01:01:02,250 --> 01:01:03,750\nA --> B\n");
+        assert_eq!(shifted("00:10:00,000 --> 00:10:02,000", 0.96, 1.0), "00:09:37,000 --> 00:09:38,920\n");
+    }
+
+    /// Trois traductions entendues à une demi-seconde près : elles finissent ensemble, au milieu ; une quatrième, d'un autre film, reste dehors.
+    #[test]
+    fn accord_entre_sous_titres() {
+        let film = film(900, 4);
+        let moved = |by: f64| film.iter().map(|t| t - by).collect::<Vec<f64>>();
+        let cues = [moved(0.0), moved(10.0), moved(-5.0), super::tests::film(900, 77)];
+        let h = |shift: f64, peak: f64| Some(Heard { speed: 1.0, shift, peak, part: 5.0 });
+        let f = settle(&[h(0.5, 12.0), h(10.1, 8.0), h(-5.0, 5.5), h(3.0, 9.0)], &cues, 3000.0);
+        for (f, want) in f.iter().zip([0.1, 10.1, -4.9]) { assert!((f.unwrap().shift - want).abs() < 0.12, "{f:?}") }
+        assert!(f[3].is_none());
+        assert!(settle(&[h(0.5, 4.0), None], &cues[..2], 3000.0).iter().all(Option::is_none));
     }
 
     #[test]
@@ -501,16 +623,28 @@ mod tests {
         println!("pistes intégrées : {:?}", crate::mkv::subtitle_times(&file).map(|v| v.iter().map(Vec::len).collect::<Vec<_>>()));
         for l in Lang::ALL {
             let t = std::time::Instant::now();
-            let v = search(&imdb, &file, l, 0.0).unwrap();
+            let v = search(&imdb, &file, l, std::env::var("CINE_DUREE").map_or(0.0, |d| d.parse().unwrap()), std::env::var("CINE_CENTRE").is_ok(), || println!("écoute du film")).unwrap();
             println!("{} : {} garantis sur {} en {:.1} s", l.name(), v.iter().filter(|f| f.sure).count(), v.len(), t.elapsed().as_secs_f64());
-            for f in v { println!("   {} {:.2} {} {}", f.sure, f.score, f.sub.lang, f.sub.release) }
+            for f in v { println!("   {} {:.2} {} {} début {:.2}", f.sure, f.score, f.sub.id, f.sub.lang, starts(&f.text)[0]) }
+        }
+    }
+
+    /// Range dans `CINE_SORTIE` les sous-titres trouvés, tels quels, pour régler la synchronisation hors de l'application.
+    #[test]
+    #[ignore]
+    fn exporter() {
+        let (file, imdb, out) = (PathBuf::from(std::env::var("CINE_FILM").unwrap()), std::env::var("CINE_IMDB").unwrap(), PathBuf::from(std::env::var("CINE_SORTIE").unwrap()));
+        let all = list(&imdb, &file).unwrap();
+        for l in Lang::ALL {
+            let some: Vec<Sub> = rank(&file, all.iter().filter(|s| l.has(&s.lang)).cloned().collect()).into_iter().take(3).collect();
+            for (s, t) in read_all(some) { std::fs::write(out.join(format!("{imdb}.{}.{}.srt", clean(&s.id), clean(&s.lang))), t).unwrap() }
         }
     }
 
     #[test]
     #[ignore]
     fn reseau_opensubtitles() {
-        let v = search("tt0111161", Path::new("The.Shawshank.Redemption.1994.1080p.BluRay.x264.mkv"), Lang::French, 0.0).unwrap();
+        let v = search("tt0111161", Path::new("The.Shawshank.Redemption.1994.1080p.BluRay.x264.mkv"), Lang::French, 0.0, false, || {}).unwrap();
         assert!(!v.is_empty() && v.iter().all(|f| Lang::French.has(&f.sub.lang)));
         assert!(v.iter().all(|f| !f.sure), "sans fichier réel, rien ne peut être garanti");
     }

@@ -74,6 +74,7 @@ enum Msg {
     Act(String, f64, &'static str),
     Event(u64, Value),
     Subs(u64, Lang, Result<Vec<Found>, String>),
+    Listening(u64, Lang),
 }
 
 #[derive(Clone)]
@@ -356,6 +357,7 @@ fn session(req: &Request, way: Way, round: u64, tx: &Sender<Msg>, rx: &Receiver<
                     Err(e) => s.say(e, 4.0),
                 }
             }
+            Ok(Msg::Listening(r, lang)) if r == round => s.say(format!("J'écoute des extraits du film pour caler les sous-titres en {}…", lang.name()), 60.0),
             Ok(Msg::Event(r, e)) if r == round => match e["event"].as_str().unwrap_or("") {
                 "property-change" => {
                     let name = e["name"].as_str().unwrap_or("");
@@ -758,9 +760,11 @@ impl Session {
         }
         let kept = subs::cached(&self.imdb, Path::new(&self.file));
         let wanted = self.sid == Some(ONLINE) || self.current_sub().is_none() && self.sid.map_or(!self.french_audio(), |s| s > 0);
-        for (i, k) in kept.iter().enumerate() { self.add_sub(&k.path, wanted && i + 1 == kept.len()); }
+        // un sous-titre non garanti reste proposé dans le menu, mais ne revient jamais tout seul
+        let last = kept.iter().rposition(|k| subs::describe(&k.path.to_string_lossy()).2);
+        for (i, k) in kept.iter().enumerate() { self.add_sub(&k.path, wanted && Some(i) == last); }
         self.refresh_tracks();
-        if self.subs_online && kept.is_empty() && subs::valid_imdb(&self.imdb) && !self.french_audio() && !self.has_french_sub() {
+        if self.subs_online && last.is_none() && subs::valid_imdb(&self.imdb) && !self.french_audio() && !self.has_french_sub() {
             self.start_search(Lang::French);
         }
     }
@@ -769,7 +773,11 @@ impl Session {
         self.subs_searching = Some(lang);
         self.say(format!("Je cherche des sous-titres en {} pour cette version du film…", lang.name()), 30.0);
         let (tx, round, imdb, file, duration) = (self.tx.clone(), self.round, self.imdb.clone(), self.file.clone(), self.num("duration", 0.0));
-        std::thread::spawn(move || { let _ = tx.send(Msg::Subs(round, lang, subs::search(&imdb, Path::new(&file), lang, duration))); });
+        let center = self.tracks("audio").iter().any(|t| t["demux-channel-count"].as_i64().is_some_and(|n| n >= 6));
+        std::thread::spawn(move || {
+            let list = subs::search(&imdb, Path::new(&file), lang, duration, center, || { let _ = tx.send(Msg::Listening(round, lang)); });
+            let _ = tx.send(Msg::Subs(round, lang, list));
+        });
     }
     /// Charge le résultat suivant. Un sous-titre non garanti ne part que sur demande (`any`).
     fn next_found(&mut self, lang: Lang, any: bool) {

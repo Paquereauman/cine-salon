@@ -21,6 +21,7 @@ mod subs;
 mod tidy;
 mod ui;
 mod update;
+mod voice;
 
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 #[cfg(not(windows))]

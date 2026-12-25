@@ -46,6 +46,45 @@ pub fn flatpak() -> bool {
     cfg!(target_os = "linux") && [PathBuf::from("/var/lib/flatpak"), home.join(".local/share/flatpak")].iter().any(|d| d.join("app/io.mpv.Mpv/current").exists())
 }
 
+/// Son d'un extrait du film (mono, 16 bits), voie centrale seule si demandé : c'est là que sont les voix d'un film 5.1.
+pub fn hear(file: &std::path::Path, at: f64, length: f64, center: bool, rate: usize) -> Option<Vec<i16>> {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let dir = crate::store::DATA.join("sous-titres");
+    std::fs::create_dir_all(&dir).ok()?;
+    let out = dir.join(format!("extrait-{}-{}.pcm", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
+    let exe = find();
+    let mut start: Vec<std::ffi::OsString> = vec![];
+    // le film en cours passe avant : disque et processeur au repos seulement
+    if cfg!(target_os = "linux") && std::path::Path::new("/usr/bin/ionice").is_file() { start.extend(["/usr/bin/ionice", "-c3", "nice", "-n15"].map(Into::into)) }
+    match exe {
+        Some(e) => start.push(e.into()),
+        None if flatpak() => {
+            start.extend(["flatpak", "run", "--die-with-parent", "--filesystem=host:ro"].map(Into::into));
+            start.push(format!("--filesystem={}", crate::store::DATA.display()).into());
+            start.push("io.mpv.Mpv".into());
+        }
+        None => return None,
+    }
+    let mut c = Command::new(&start[0]);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_4000); // sans fenêtre noire, priorité basse
+    c.args(&start[1..]).args(["--no-config", "--no-terminal", "--vid=no", "--sid=no", "--sub-auto=no", "--audio-file-auto=no", "--load-scripts=no", "--ytdl=no",
+        "--hr-seek=yes", "--cache=no", "--demuxer-max-bytes=16MiB", "--audio-channels=mono", "--audio-format=s16", "--gapless-audio=yes", "--ao=pcm", "--ao-pcm-waveheader=no"])
+        .arg(format!("--audio-samplerate={rate}")).arg(format!("--start={at:.3}")).arg(format!("--length={length}"));
+    if center { c.arg("--af=lavfi=[pan=mono|c0=FC]"); }
+    let mut named = std::ffi::OsString::from("--ao-pcm-file=");
+    named.push(&out);
+    let mut child = c.arg(named).arg("--").arg(file).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok()?;
+    let limit = Instant::now() + Duration::from_secs(90);
+    while child.try_wait().ok()?.is_none() {
+        if Instant::now() > limit { let _ = child.kill(); let _ = child.wait(); break }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let b = std::fs::read(&out).ok();
+    let _ = std::fs::remove_file(&out);
+    Some(b?.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect())
+}
+
 pub struct Mpv {
     pub child: Child,
     rpc: BufReader<Conn>,
